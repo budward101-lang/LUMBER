@@ -1,17 +1,18 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v3.0
+  LT2 · AUTO BUY & HAUL  v3.1
   ------------------------------------------------------------
   • TP the item onto the counter, TP you in front of the NPC,
     hold E, answer the prompt with "yes", then TP it home.
-  • Item is dragged in short human-like hops before it lands.
-  • You walk up to the item and stand close to the counter.
+  • Grab is handled for a couple of seconds before it moves.
+  • Item travels to the counter in many small registered steps.
+  • You stand tight against the counter, square with the NPC.
   • Index scans every descendant, names from values AND attributes.
   • "Out" only after exact, containment and word passes all miss.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v3.0"
+local VERSION = "v3.1"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -576,7 +577,33 @@ local function counterSpot(counter, cashier)
     local size = counter.Size
 
     local half = math.abs(dir.X) * size.X * 0.5 + math.abs(dir.Z) * size.Z * 0.5
-    local spot = counter.Position + dir * (half + 1.5)
+    local halfSide = math.abs(dir.X) * size.Z * 0.5 + math.abs(dir.Z) * size.X * 0.5
+
+    local npc = cashier and partOf(cashier)
+
+    -- slide along the counter until we are square with the shopkeeper
+    local lateral = Vector3.new()
+    if npc then
+        local toNpc = npc.Position - counter.Position
+        toNpc = Vector3.new(toNpc.X, 0, toNpc.Z)
+        local along = toNpc:Dot(dir)
+        local side = toNpc - dir * along
+        if side.Magnitude > 0.05 then
+            lateral = side.Unit * math.min(side.Magnitude, halfSide * 0.8)
+        end
+    end
+
+    local spot = counter.Position + lateral + dir * (half + 1.0)
+
+    -- if the shopkeeper is stuck way down the counter, work the near end instead
+    if npc and (spot - npc.Position).Magnitude > 7 and lateral.Magnitude > 0.05 then
+        local endSpot = counter.Position
+            + lateral.Unit * (halfSide + 1.0)
+            + dir * 1.0
+        if (endSpot - npc.Position).Magnitude < (spot - npc.Position).Magnitude then
+            spot = endSpot
+        end
+    end
 
     local params = RaycastParams.new()
     params.FilterType = RAY_EXCLUDE
@@ -584,7 +611,6 @@ local function counterSpot(counter, cashier)
     local hit = workspace:Raycast(spot + Vector3.new(0, 8, 0), Vector3.new(0, -26, 0), params)
     local y = hit and (hit.Position.Y + 3) or spot.Y
 
-    local npc = cashier and partOf(cashier)
     local target = npc
         and Vector3.new(npc.Position.X, y, npc.Position.Z)
         or Vector3.new(counter.Position.X, y, counter.Position.Z)
@@ -611,9 +637,9 @@ local function standAtCounter(counter, cashier)
             flat = Vector3.new(flat.X, 0, flat.Z)
             local gap = flat.Magnitude
             local front = gap > 0.01 and flat.Unit:Dot(dir) or 0
-            local nearNPC = not npc or (r.Position - npc.Position).Magnitude < 14
+            local nearNPC = not npc or (r.Position - npc.Position).Magnitude < 9
 
-            if front > 0.35 and gap > 1.2 and gap < 7 and nearNPC then
+            if front > 0.3 and gap > 0.8 and gap < 6 and nearNPC then
                 if npc then
                     local look = CFrame.lookAt(
                         r.Position,
@@ -625,7 +651,7 @@ local function standAtCounter(counter, cashier)
             end
         end
 
-        goal = counterSpot(counter, cashier) + dir * (attempt * 1.0)
+        goal = counterSpot(counter, cashier) + dir * (attempt * 0.8)
         task.wait(0.1)
     end
 
@@ -659,7 +685,7 @@ local function standByItem(part, counter)
     if dir.Magnitude < 0.1 then dir = Vector3.new(0, 0, 1) end
     dir = dir.Unit
 
-    local spot = part.Position + dir * 3 + Vector3.new(0, 2.5, 0)
+    local spot = part.Position + dir * 2.4 + Vector3.new(0, 2.5, 0)
 
     local params = RaycastParams.new()
     params.FilterType = RAY_EXCLUDE
@@ -670,11 +696,42 @@ local function standByItem(part, counter)
     pcall(function()
         char:PivotTo(CFrame.lookAt(spot, Vector3.new(part.Position.X, spot.Y, part.Position.Z)))
     end)
-    task.wait(0.12)
+    task.wait(0.15)
+end
+
+local function fiddleWith(host, from, target)
+    -- grab, then handle the thing for a while, drifting slightly forward
+    fireDrag(host)
+    task.wait(0.15)
+
+    for i = 1, 12 do
+        if not host.Parent then return end
+
+        local drift = from:Lerp(target, 0.02 + (i / 12) * 0.13)
+        local ang = i * 1.7
+        local r = 0.3 + math.random() * 0.55
+        local wob = Vector3.new(
+            math.cos(ang) * r,
+            math.random() * 0.35,
+            math.sin(ang) * r
+        )
+        local yaw = CFrame.Angles(0, math.rad((math.random() - 0.5) * 10), 0)
+
+        setPose(host, drift * yaw + wob)
+        if math.random() < 0.6 then fireDrag(host) end
+        task.wait(0.08 + math.random() * 0.1)
+    end
+
+    -- let go, re-grip, like a player getting a better hold
+    fireDrag(host)
+    task.wait(0.2)
+    fireDrag(host)
+    task.wait(0.15)
 end
 
 local function dragOver(host, from, target)
-    local steps = 7 + math.random(0, 3)
+    local dist = (target.Position - from.Position).Magnitude
+    local steps = math.clamp(math.floor(dist / 1.1) + 8, 12, 44)
 
     for i = 1, steps do
         if not host.Parent then return end
@@ -683,17 +740,22 @@ local function dragOver(host, from, target)
         local eased = t * t * (3 - 2 * t)
         local pos = from:Lerp(target, eased)
 
-        local amp = (1 - eased) * 0.5 + 0.04
+        local amp = (1 - eased) * 0.55 + 0.04
         local wob = Vector3.new(
             (math.random() - 0.5) * amp,
-            math.random() * amp * 0.4,
+            math.random() * amp * 0.45,
             (math.random() - 0.5) * amp
         )
-        local yaw = CFrame.Angles(0, (math.random() - 0.5) * math.rad(5), 0)
+        local yaw = CFrame.Angles(0, math.rad((math.random() - 0.5) * 6), 0)
 
         setPose(host, pos * yaw + wob)
-        if math.random() < 0.5 then fireDrag(host) end
-        task.wait(0.04 + math.random() * 0.05)
+        if math.random() < 0.6 then fireDrag(host) end
+        task.wait(0.05 + math.random() * 0.07)
+
+        -- occasional pause mid-haul so the motion isn't uniform
+        if i % 7 == 0 and i < steps then
+            task.wait(0.15 + math.random() * 0.2)
+        end
     end
 end
 
@@ -708,31 +770,39 @@ local function putOnCounter(host, counter)
     local start = getPose(host)
     if not start then return false end
 
-    -- walk up to the item like a player would
     standByItem(part, counter)
 
     local target = CFrame.new(counter.Position + Vector3.new(0, 3, 0)) * (start - start.Position)
 
-    -- pick it up
+    -- mess with it for a couple of seconds first
+    fiddleWith(host, start, target)
+    task.wait(0.12)
+
+    -- haul the rest of the way in small steps
+    dragOver(host, getPose(host) or start, target)
+    task.wait(0.08)
+
+    -- land it, then shuffle in place so the drop registers as settled
     fireDrag(host)
     task.wait(0.1)
-
-    -- haul it over in short uneven hops with wobble
-    dragOver(host, start, target)
-    task.wait(0.05)
-
-    -- release, then re-assert the exact landing spot
-    fireDrag(host)
-    task.wait(0.07)
     setPose(host, target)
     fireDrag(host)
-    task.wait(0.12)
+
+    for i = 1, 6 do
+        local off = Vector3.new((math.random() - 0.5) * 0.2, 0, (math.random() - 0.5) * 0.2)
+        setPose(host, target + off)
+        if i % 2 == 0 then fireDrag(host) end
+        task.wait(0.09)
+    end
+
     setPose(host, target)
+    fireDrag(host)
+    task.wait(0.5)
 
     for _ = 1, 6 do
         if itemOnCounter(host, counter) then break end
         setPose(host, target)
-        task.wait(0.1)
+        task.wait(0.12)
     end
 
     return itemOnCounter(host, counter)
@@ -799,7 +869,7 @@ local function talkAndBuy(cashier, counter, spotCF)
         say(("Talking to the shopkeeper (%d/3)..."):format(attempt))
         local placed, spot = standAtCounter(counter, cashier)
         spotCF = spot or spotCF
-        task.wait(0.2)
+        task.wait(0.25)
 
         if SetChatting then pcall(function() SetChatting:InvokeServer(1) end) end
         pressE(0.5)
@@ -821,7 +891,7 @@ local function talkAndBuy(cashier, counter, spotCF)
             if result then break end
 
             local r = rootOf()
-            if r and spotCF and (r.Position - spotCF.Position).Magnitude > 4 then
+            if r and spotCF and (r.Position - spotCF.Position).Magnitude > 3 then
                 local _, again = standAtCounter(counter, cashier)
                 spotCF = again or spotCF
             end
@@ -918,6 +988,7 @@ local function buyOne(name)
         return false
     end
 
+    task.wait(0.6)
     local bought = talkAndBuy(cashier, counter, nil)
 
     if not bought then
