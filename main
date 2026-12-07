@@ -1,24 +1,22 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v3.3
+  LT2 · AUTO BUY & HAUL  v3.4
   ------------------------------------------------------------
-  • TP you beside the item, grab it, hold it, walk it to the
+  • TP you beside the item, grab it properly, walk it to the
     counter, drag it over the edge, hold E, answer "yes",
     then TP it home.
+  • Grab uses the item's own proximity prompt when the game has
+    one, and only falls back to the drag remote if it doesn't.
+  • The item is never snapped to your hand unless the grab failed
+    — it rides the game's own hold, so no teleporting.
   • Falls back to short hops if the humanoid gets snagged.
   • You stand tight against the counter, square with the NPC.
   • Index scans every descendant, names from values AND attributes.
   • "Out" only after exact, containment and word passes all miss.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
-
-  v3.3
-  • Stand gap tightened right up against the counter face.
-  • Pickup is a single clean grab, no clicking storm.
-  • Item is carried and dragged over the lip as you walk, instead
-    of being teleported onto the countertop.
 ============================================================]]
 
-local VERSION = "v3.3"
+local VERSION = "v3.4"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -61,9 +59,11 @@ local working = false
 
 -- // tuning --------------------------------------------------
 local STAND_GAP  = 0.55   -- how far off the counter face we stand
-local CARRY_OUT  = 3.4    -- how far in front we hold the item
+local CARRY_OUT  = 3.4    -- how far in front the item rides
 local CARRY_DROP = 7      -- distance at which the carry starts easing to the top
 local COUNTER_UP = 3.2    -- height above the counter to release at
+local HAND_SLACK = 1.5    -- allowed drift before we correct the item by hand
+local LOST_DIST  = 8      -- further than this from the hand and we re-grab
 
 -- // input ---------------------------------------------------
 local function pressE(hold)
@@ -680,6 +680,39 @@ local function itemOnCounter(host, counter)
     return flat.Magnitude < 9 and math.abs(p.Position.Y - counter.Position.Y) < 9
 end
 
+-- // grabbing -------------------------------------------------
+local GRAB_WORDS = { "grab", "pick", "hold", "carry", "lift", "drag", "take" }
+
+local function findGrabPrompt(host)
+    local best, bestScore = nil, 0
+    for _, d in ipairs(host:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Enabled then
+            local text = ((d.ActionText or "") .. " " .. (d.ObjectText or "")):lower()
+            local s = 1
+            for _, w in ipairs(GRAB_WORDS) do
+                if text:find(w, 1, true) then
+                    s = 2
+                    break
+                end
+            end
+            if s > bestScore then
+                best, bestScore = d, s
+            end
+        end
+    end
+    return best
+end
+
+local function firePrompt(prompt)
+    if not prompt or not prompt.Parent then return false end
+    if type(fireproximityprompt) == "function" then
+        local ok = pcall(fireproximityprompt, prompt)
+        if ok then return true end
+    end
+    pressE((prompt.HoldDuration or 0) + 0.25)
+    return true
+end
+
 -- // put the item on the counter ------------------------------
 local function standByItem(part, counter)
     local char = player.Character
@@ -767,12 +800,35 @@ local function putOnCounter(host, counter, cashier)
 
     standByItem(part, counter)
 
-    -- one clean grab; the carry loop below keeps the hold alive
-    fireDrag(host)
-    task.wait(0.25)
+    -- // grab it the way the game expects -------------------
+    -- use the item's own prompt if it has one, so the game holds it for us
+    local prompt = findGrabPrompt(host)
+    local method = prompt and "prompt" or "drag"
+    local startY = part.Position.Y
 
-    -- carry it in front of us, easing toward the counter top as we close in,
-    -- so it gets dragged over the lip rather than snapping there
+    if prompt then
+        firePrompt(prompt)
+    else
+        fireDrag(host)
+    end
+    task.wait(0.45)
+
+    local after = partOf(host)
+    local lifted = after and (after.Position.Y > startY + 1)
+
+    if not lifted then
+        -- the prompt didn't take, use the drag remote and seat it in hand once
+        method = "drag"
+        fireDrag(host)
+        task.wait(0.25)
+        local hand = carryPose()
+        if hand then setPose(host, hand) end
+        task.wait(0.2)
+    end
+
+    -- // carry it -------------------------------------------
+    -- the item is already riding the hand, so only correct it when it
+    -- drifts or when we start easing it up toward the countertop
     local carrying = true
     task.spawn(function()
         while carrying and host.Parent do
@@ -782,11 +838,18 @@ local function putOnCounter(host, counter, cashier)
             local flat = r.Position - spot.Position
             flat = Vector3.new(flat.X, 0, flat.Z)
             local blend = math.clamp(1 - flat.Magnitude / CARRY_DROP, 0, 1)
+            local want = (r.CFrame * CFrame.new(0, -1.0, -CARRY_OUT)):Lerp(target, blend)
 
-            local hand = r.CFrame * CFrame.new(0, -1.0, -CARRY_OUT)
-            setPose(host, hand:Lerp(target, blend))
-            fireDrag(host)
-            task.wait(0.05)
+            local cur = partOf(host)
+            if cur then
+                local err = (cur.Position - want.Position).Magnitude
+                if err > LOST_DIST then
+                    fireDrag(host)
+                elseif blend > 0.02 or err > HAND_SLACK then
+                    setPose(host, want)
+                end
+            end
+            task.wait(0.06)
         end
     end)
 
@@ -798,20 +861,24 @@ local function putOnCounter(host, counter, cashier)
     carrying = false
     task.wait(0.1)
 
-    -- finish the last stretch over the edge while still dragging it
-    for i = 1, 7 do
+    -- finish the last stretch over the edge while still holding it
+    for i = 1, 10 do
         if not host.Parent then break end
         local r = rootOf()
         if not r then break end
         local hand = r.CFrame * CFrame.new(0, -1.0, -CARRY_OUT)
-        setPose(host, hand:Lerp(target, 0.55 + i * 0.064))
-        fireDrag(host)
-        task.wait(0.07)
+        setPose(host, hand:Lerp(target, 0.15 + i * 0.085))
+        task.wait(0.06)
     end
 
-    -- let go; the item is already over the counter and drops the short way
-    setPose(host, target)
-    fireDrag(host)
+    -- let go the same way we picked it up
+    local released = false
+    if method == "prompt" then
+        released = firePrompt(prompt)
+    end
+    if not released then
+        fireDrag(host)
+    end
     task.wait(0.45)
 
     for _ = 1, 8 do
@@ -820,10 +887,8 @@ local function putOnCounter(host, counter, cashier)
 
         local lift = CFrame.new(target.Position + Vector3.new(0, 0.9, 0)) * rot
         setPose(host, lift)
-        fireDrag(host)
         task.wait(0.15)
         setPose(host, target)
-        fireDrag(host)
         task.wait(0.2)
     end
 
