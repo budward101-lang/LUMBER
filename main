@@ -1,8 +1,9 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v2.4
+  LT2 · AUTO BUY & HAUL  v2.5
   ------------------------------------------------------------
-  • List shows every buyable item in the game. "Out" is only
-    shown after a live failed search, never from a guess.
+  • Stock lives in a cached index, rebuilt on a slow timer and
+    on shop changes. List refresh is lookups, not tree walks.
+  • List shows every buyable item. "Out" only after a real miss.
   • Character walks to the front face of the counter, squares up
     to the cashier, chats, pays, then snaps the item home.
   • Item travel is one straight eased glide. No wobble.
@@ -12,7 +13,7 @@
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v2.4"
+local VERSION = "v2.5"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -49,6 +50,51 @@ local busy  = {}
 local queue = {}
 local working = false
 
+-- // caches --------------------------------------------------
+local partCache  = setmetatable({}, { __mode = "k" })
+local nameCache  = setmetatable({}, { __mode = "k" })
+
+local function partOf(obj)
+    if not obj then return nil end
+    if obj:IsA("BasePart") then return obj end
+
+    local cached = partCache[obj]
+    if cached ~= nil then return cached or nil end
+
+    local found = obj.PrimaryPart
+        or obj:FindFirstChild("WoodSection")
+        or obj:FindFirstChildWhichIsA("BasePart", true)
+    partCache[obj] = found or false
+    return found
+end
+
+local function boxNameOf(obj)
+    local cached = nameCache[obj]
+    if cached ~= nil then return cached or nil end
+
+    local out
+    for _, key in ipairs({ "BoxItemName", "ItemName", "PurchasedBoxItemName" }) do
+        local v = obj:FindFirstChild(key)
+        if v then
+            local val = v.Value
+            if typeof(val) == "string" then
+                if val ~= "" then out = val break end
+            elseif typeof(val) == "Instance" then
+                local inner = val:FindFirstChild("ItemName")
+                if inner and typeof(inner.Value) == "string" then
+                    if inner.Value ~= "" then out = inner.Value break end
+                elseif val.Name ~= "" then
+                    out = val.Name
+                    break
+                end
+            end
+        end
+    end
+
+    nameCache[obj] = out or false
+    return out
+end
+
 -- // cashier registry ---------------------------------------
 local cashierIDs  = {}
 local promptCache = {}
@@ -69,6 +115,27 @@ local function notify(text)
     pcall(function() SendNotice:Fire(text) end)
 end
 
+local promptTargets = {}
+local promptAt = 0
+
+local function refreshPromptTargets()
+    local out = {}
+    local pg = player:FindFirstChild("PlayerGui")
+    if pg then
+        for _, d in ipairs(pg:GetDescendants()) do
+            if d:IsA("GuiObject") then
+                local n = d.Name:lower()
+                if n:find("prompt", 1, true) or n:find("dialog", 1, true)
+                    or n:find("bubble", 1, true) or n:find("notice", 1, true) then
+                    table.insert(out, d)
+                end
+            end
+        end
+    end
+    promptTargets = out
+    promptAt = os.clock()
+end
+
 local function clearPrompts()
     if SetChatting then pcall(function() SetChatting:InvokeServer(0) end) end
 
@@ -81,17 +148,10 @@ local function clearPrompts()
         if r and r:IsA("RemoteEvent") then pcall(function() r:FireServer() end) end
     end
 
-    local pg = player:FindFirstChild("PlayerGui")
-    if not pg then return end
-    for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("GuiObject") and d.Visible then
-            local n = d.Name:lower()
-            if n:find("prompt", 1, true)
-                or n:find("dialog", 1, true)
-                or n:find("bubble", 1, true)
-                or n:find("notice", 1, true) then
-                pcall(function() d.Visible = false end)
-            end
+    if os.clock() - promptAt > 8 then refreshPromptTargets() end
+    for _, d in ipairs(promptTargets) do
+        if d.Parent and d.Visible then
+            pcall(function() d.Visible = false end)
         end
     end
 end
@@ -134,14 +194,6 @@ local function tp(cf)
     pcall(function() char:PivotTo(cf) end)
 end
 
-local function partOf(obj)
-    if not obj then return nil end
-    if obj:IsA("BasePart") then return obj end
-    return obj.PrimaryPart
-        or obj:FindFirstChild("WoodSection")
-        or obj:FindFirstChildWhichIsA("BasePart", true)
-end
-
 local function enqueue(fn)
     table.insert(queue, fn)
     if working then return end
@@ -161,31 +213,6 @@ local function norm(s)
     return (tostring(s):lower():gsub("[%s_%-%./]", ""))
 end
 
-local function valueName(v)
-    local val = v.Value
-    if typeof(val) == "string" then return val end
-    if typeof(val) == "Instance" then
-        local inner = val:FindFirstChild("ItemName")
-        if inner and typeof(inner.Value) == "string" then return inner.Value end
-        return val.Name
-    end
-    return nil
-end
-
-local function boxNameOf(obj)
-    for _, key in ipairs({ "BoxItemName", "ItemName", "PurchasedBoxItemName" }) do
-        local v = obj:FindFirstChild(key)
-        if v then
-            local n = valueName(v)
-            if n and n ~= "" then return n end
-        end
-    end
-    return nil
-end
-
--- 4 = box name exact, 3 = box name fuzzy, 2 = model name exact,
--- 1 = model name fuzzy. Fuzzy is containment either direction, so
--- "GiftOfInfiniteIdeas" still hits "Green Gift of Infinite Ideas".
 local function score(obj, target)
     local t = norm(target)
     if t == "" then return 0 end
@@ -221,19 +248,6 @@ local function candidate(obj)
     return nil
 end
 
-local function scan(container, target, best, bestScore)
-    for _, obj in ipairs(container:GetDescendants()) do
-        local cand = candidate(obj)
-        if cand and partOf(cand) then
-            local s = score(obj, target)
-            if s > bestScore then
-                best, bestScore = cand, s
-            end
-        end
-    end
-    return best, bestScore
-end
-
 local function shopFolders()
     local out = {}
     for _, obj in ipairs(workspace:GetChildren()) do
@@ -247,35 +261,81 @@ local function shopFolders()
     return out
 end
 
-local function findStoreItem(name)
-    local best, bestScore = nil, 0
+-- // stock index ---------------------------------------------
+-- exact  : normalized box/model name -> model
+-- partial: flat list of { tok, model } for fuzzy fallback
+local stockIndex = { exact = {}, partial = {} }
+local indexAt = 0
+local indexBuilds = 0
+local INDEX_TTL = 8
 
-    best, bestScore = scan(ShopItems, name, best, bestScore)
-    if bestScore >= 4 then return best end
+local function indexAdd(tok, model)
+    if not tok or tok == "" then return end
+    local n = norm(tok)
+    if #n < 4 then return end
+    if not stockIndex.exact[n] then
+        stockIndex.exact[n] = model
+    end
+    table.insert(stockIndex.partial, { tok = n, model = model })
+end
 
+local function indexWalk(container, depth)
+    for _, obj in ipairs(container:GetChildren()) do
+        local cand = candidate(obj)
+        if cand then
+            local part = partOf(cand)
+            if part then
+                indexAdd(boxNameOf(cand), cand)
+                indexAdd(boxNameOf(part), cand)
+                indexAdd(cand.Name, cand)
+            end
+        end
+        if depth < 3 then indexWalk(obj, depth + 1) end
+    end
+end
+
+local function rebuildIndex()
+    stockIndex = { exact = {}, partial = {} }
+    indexWalk(ShopItems, 0)
     for _, store in ipairs(Stores:GetChildren()) do
-        if store ~= ShopItems then
-            best, bestScore = scan(store, name, best, bestScore)
+        if store ~= ShopItems then indexWalk(store, 0) end
+    end
+    for _, folder in ipairs(shopFolders()) do indexWalk(folder, 0) end
+    indexAt = os.clock()
+    indexBuilds = indexBuilds + 1
+end
+
+local function lookup(name)
+    local t = norm(name)
+    if t == "" then return nil end
+
+    local exact = stockIndex.exact[t]
+    if exact and exact.Parent then return exact end
+
+    if #t >= 4 then
+        for _, entry in ipairs(stockIndex.partial) do
+            local tok = entry.tok
+            if tok:find(t, 1, true) or t:find(tok, 1, true) then
+                if entry.model.Parent then return entry.model end
+            end
         end
     end
-    if bestScore >= 4 then return best end
 
-    for _, folder in ipairs(shopFolders()) do
-        best, bestScore = scan(folder, name, best, bestScore)
-    end
-    if bestScore >= 4 then return best end
+    return nil
+end
 
-    if bestScore >= 2 then return best end
+-- full search, only used on a purchase
+local function findStoreItem(name)
+    local hit = lookup(name)
+    if hit then return hit end
 
     for _, obj in ipairs(workspace:GetDescendants()) do
         local cand = candidate(obj)
         if cand and partOf(cand) then
-            local s = score(obj, name)
-            if s >= 2 then return cand end
+            if score(obj, name) >= 2 then return cand end
         end
     end
-
-    return best
+    return nil
 end
 
 local function findLoose(name)
@@ -305,6 +365,22 @@ local function priceOf(name)
     local info = ItemInfo:FindFirstChild(name)
     local price = info and info:FindFirstChild("Price")
     return price and price.Value
+end
+
+-- // stock state ---------------------------------------------
+local stockState = {}
+local STOCK_TTL = 8
+
+local function stockOf(name)
+    local t = norm(name)
+    if t == "" then return false end
+
+    local c = stockState[t]
+    if c and os.clock() - c.at < STOCK_TTL then return c.found end
+
+    local found = lookup(name) ~= nil
+    stockState[t] = { found = found, at = os.clock() }
+    return found
 end
 
 -- // counter + cashier resolution ----------------------------
@@ -503,7 +579,7 @@ local function dragToCounter(model, counter)
     end
 
     local dist = (goal - start.Position).Magnitude
-    local steps = math.clamp(math.floor(dist / 2.5), 10, 36)
+    local steps = math.clamp(math.floor(dist / 3), 8, 28)
     for i = 1, steps do
         if not model.Parent then
             busy[model] = nil
@@ -515,7 +591,7 @@ local function dragToCounter(model, counter)
             model:PivotTo(CFrame.new(Vector3.lerp(start.Position, goal, eased)) * rot)
         end)
         Drag:FireServer(model)
-        task.wait(0.03)
+        task.wait(0.035)
     end
 
     pcall(function() model:PivotTo(CFrame.new(goal) * rot) end)
@@ -678,7 +754,8 @@ local function buyOne(name)
         say(("%s out of stock — waiting..."):format(name))
         for _ = 1, 300 do
             if not State.running then break end
-            task.wait(0.1)
+            task.wait(0.15)
+            stockState[norm(name)] = nil
             storeItem = findStoreItem(name)
             if storeItem then break end
         end
@@ -1019,93 +1096,14 @@ local selLbl = mk("TextLabel", {
     TextXAlignment = Enum.TextXAlignment.Left,
 }, panel)
 
--- // stock tracking ------------------------------------------
+-- // rows ----------------------------------------------------
 local rows = {}
 local rowCount = 0
-local tokens = {}
-local tokensAt = 0
-
-local stockState = {}   -- name -> { found = bool, at = clock }
-local STOCK_TTL = 4
-local CHECK_BUDGET = 40
 
 local ROW_H = 26
 local ROW_BG      = Color3.fromRGB(30, 32, 35)
 local ROW_BG_HOV  = Color3.fromRGB(38, 41, 45)
 local ROW_BG_SEL  = Color3.fromRGB(38, 66, 46)
-
-local function harvest(container, set)
-    for _, obj in ipairs(container:GetDescendants()) do
-        local n = norm(obj.Name)
-        if #n >= 4 then set[n] = true end
-
-        local bn = boxNameOf(obj)
-        if bn then
-            local b = norm(bn)
-            if #b >= 4 then set[b] = true end
-        end
-
-        local cand = candidate(obj)
-        if cand and partOf(cand) then
-            local cn = norm(cand.Name)
-            if #cn >= 4 then set[cn] = true end
-        end
-    end
-end
-
-local function rebuildTokens()
-    local set = {}
-    harvest(ShopItems, set)
-    for _, store in ipairs(Stores:GetChildren()) do
-        if store ~= ShopItems then harvest(store, set) end
-    end
-    for _, folder in ipairs(shopFolders()) do harvest(folder, set) end
-    tokens = set
-    tokensAt = os.clock()
-end
-
--- cheap guess from the harvested names
-local function tokenSaysStocked(name)
-    local t = norm(name)
-    if t == "" then return false end
-    if tokens[t] then return true end
-    if #t < 4 then return true end
-    for token in pairs(tokens) do
-        if token:find(t, 1, true) or t:find(token, 1, true) then
-            return true
-        end
-    end
-    return false
-end
-
--- never reports "out" without a real search backing it up
-local function stockOf(name, budget)
-    local t = norm(name)
-    if t == "" then return false end
-
-    local cached = stockState[t]
-    if cached and os.clock() - cached.at < STOCK_TTL then
-        return cached.found
-    end
-
-    if cached == nil then
-        if tokenSaysStocked(name) then
-            stockState[t] = { found = true, at = os.clock() }
-            return true
-        end
-        if budget.n <= 0 then return true end
-        budget.n = budget.n - 1
-        local found = findStoreItem(name) ~= nil
-        stockState[t] = { found = found, at = os.clock() }
-        return found
-    end
-
-    if budget.n <= 0 then return cached.found end
-    budget.n = budget.n - 1
-    local found = findStoreItem(name) ~= nil
-    stockState[t] = { found = found, at = os.clock() }
-    return found
-end
 
 local refreshList
 
@@ -1140,17 +1138,16 @@ local function makeRow(name)
     return btn
 end
 
+local lastSig
+
 refreshList = function()
     if not gui.Parent then return end
-    if os.clock() - tokensAt > 1.5 then rebuildTokens() end
+
+    if os.clock() - indexAt > INDEX_TTL then rebuildIndex() end
 
     local filter = search.Text:lower()
     filter = filter:gsub("^%s+", ""):gsub("%s+$", "")
     local purse = money()
-    local budget = { n = CHECK_BUDGET }
-
-    -- the selected item always gets a check slot first
-    if State.item then stockOf(State.item, budget) end
 
     local groups = { {}, {}, {}, {} }
     local total, outCount = 0, 0
@@ -1163,7 +1160,7 @@ refreshList = function()
             total = total + 1
 
             if filter == "" or name:lower():find(filter, 1, true) then
-                local stocked = stockOf(name, budget)
+                local stocked = stockOf(name)
                 if not stocked then outCount = outCount + 1 end
 
                 local short_ = price.Value > purse
@@ -1187,6 +1184,17 @@ refreshList = function()
             for _, e in ipairs(g) do table.insert(names, e) end
         end
     end
+
+    -- skip all DOM work when nothing visible changed
+    local sig = table.concat({
+        tostring(#names), tostring(purse), tostring(State.item),
+        tostring(State.affordable), tostring(indexBuilds), filter,
+    }, "|")
+    if sig == lastSig then
+        diag.Text = ("%d buyable · %d shown · %d out"):format(total, #names, outCount)
+        return
+    end
+    lastSig = sig
 
     local shown = {}
     for i, entry in ipairs(names) do
@@ -1304,8 +1312,9 @@ local refreshBtn = mk("TextButton", {
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, refreshBtn)
 refreshBtn.MouseButton1Click:Connect(function()
-    tokensAt = 0
     stockState = {}
+    lastSig = nil
+    rebuildIndex()
     refreshList()
 end)
 
@@ -1420,6 +1429,7 @@ buyBtn.MouseButton1Click:Connect(function()
             warn("[LT2Haul] " .. tostring(err))
         end
 
+        lastSig = nil
         refreshList()
     end)
 end)
@@ -1443,7 +1453,7 @@ end)
 
 search:GetPropertyChangedSignal("Text"):Connect(refreshList)
 
-rebuildTokens()
+rebuildIndex()
 refreshList()
 
 local function destroy()
@@ -1455,6 +1465,22 @@ end
 
 closeBtn.MouseButton1Click:Connect(destroy)
 getgenv().LT2Haul = { destroy = destroy }
+
+-- stock changes: debounced index rebuild
+local rebuildQueued = false
+local function queueRebuild()
+    if rebuildQueued then return end
+    rebuildQueued = true
+    task.delay(1.5, function()
+        rebuildQueued = false
+        if not gui.Parent then return end
+        rebuildIndex()
+        lastSig = nil
+        if not State.running then refreshList() end
+    end)
+end
+pcall(function() Stores.DescendantAdded:Connect(queueRebuild) end)
+pcall(function() Stores.DescendantRemoving:Connect(queueRebuild) end)
 
 local lastMoney = -1
 task.spawn(function()
@@ -1480,14 +1506,14 @@ end)
 
 task.spawn(function()
     while gui.Parent do
-        task.wait(2)
+        task.wait(4)
         if not State.running then refreshList() end
     end
 end)
 
 task.spawn(function()
     while gui.Parent do
-        task.wait(1.5)
+        task.wait(3)
         if State.running then clearPrompts() end
     end
 end)
