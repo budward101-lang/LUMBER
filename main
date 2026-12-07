@@ -1,18 +1,18 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v2.1
+  LT2 · AUTO BUY & HAUL  v2.2
   ------------------------------------------------------------
-  • List shows only items currently on a shelf, and only ones
-    you can afford (AFFORDABLE toggle shows the rest).
-  • Grabs the item, drags it on a bent path to the counter,
-    stands you at the counter, chats the cashier, pays, then
-    snaps the purchase straight onto your plot.
+  • List shows only items currently on a shelf, unique, sorted,
+    affordable first. AFFORDABLE hides the rest.
+  • Grab: one reach, one clean straight glide, stand at the
+    counter once, chat, pay, snap home. No wiggle, no camera
+    thrashing.
   • Purchase failure still snaps the item home. "GRAB SELECTED"
     skips paying entirely.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v2.1"
+local VERSION = "v2.2"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -341,20 +341,20 @@ local function standAtCounter(counter, cashier)
     away = away.Unit
 
     local y = hrp.Position.Y
-    local spot = counter.Position + away * 5.5
+    local spot = counter.Position + away * 5
     local goal = CFrame.lookAt(
         Vector3.new(spot.X, y, spot.Z),
         Vector3.new(base.X, counter.Position.Y + 2, base.Z)
     )
 
-    for _ = 1, 4 do
+    for _ = 1, 2 do
         if not rootOf() then return false end
         pcall(function()
             player.Character:PivotTo(goal)
             local r = rootOf()
             if r then r.CFrame = goal end
         end)
-        task.wait(0.18)
+        task.wait(0.15)
         local r = rootOf()
         if r and (r.Position - goal.Position).Magnitude < 4 then
             return true, goal
@@ -371,35 +371,17 @@ local function itemOnCounter(model, counter)
     return flat.Magnitude < 6 and math.abs(p.Position.Y - counter.Position.Y) < 6
 end
 
--- // dragging ------------------------------------------------
-local function dragLeg(model, part, from, to, steps, wobble)
-    local travel = to.Position - from.Position
-    travel = Vector3.new(travel.X, 0, travel.Z)
-    local perp = travel.Magnitude > 0.1
-        and Vector3.new(-travel.Z, 0, travel.X).Unit
-        or Vector3.zero
-    local behind = travel.Magnitude > 0.1
-        and -travel.Unit * 4
-        or Vector3.new(0, 0, 4)
-
-    local base = from - from.Position
-    local phase = math.random() * 6.28
-
-    for i = 1, steps do
-        if not model.Parent then return false end
-        local a = i / steps
-        local eased = a * a * (3 - 2 * a)
-        local off = perp * (math.sin(a * 6.28 + phase) * (wobble or 0))
-        local pos = Vector3.lerp(from.Position, to.Position, eased) + off
-
-        pcall(function() model:PivotTo(CFrame.new(pos) * base) end)
-        tp(CFrame.new(part.Position + behind + Vector3.new(0, 5, 0)))
-        Drag:FireServer(model)
-        task.wait(0.03 + math.random() * 0.03)
-    end
-    return true
+local function placeOnCounter(model, counter)
+    local part = partOf(model)
+    if not part then return end
+    local pivot = model:GetPivot()
+    local rot = pivot - pivot.Position
+    pcall(function()
+        model:PivotTo(CFrame.new(counter.Position + Vector3.new(0, 3, 0)) * rot)
+    end)
 end
 
+-- // dragging (one reach, one straight glide) -----------------
 local function dragToCounter(model, counter)
     if busy[model] then return false end
     local part = partOf(model)
@@ -409,39 +391,40 @@ local function dragToCounter(model, counter)
     if model:IsA("Model") then model.PrimaryPart = part end
 
     local start = model:GetPivot()
-    local top = CFrame.new(counter.Position + Vector3.new(0, 3, 0))
+    local goal = counter.Position + Vector3.new(0, 3, 0)
+    local rot = start - start.Position
 
-    for _ = 1, 6 do
-        if not model.Parent then break end
-        tp(CFrame.new(part.Position + Vector3.new(0, 5, 5)))
+    -- reach in and take hold
+    tp(CFrame.new(part.Position + Vector3.new(0, 4, 4)))
+    task.wait(0.12)
+    for _ = 1, 2 do
         Drag:FireServer(model)
-        task.wait(0.07)
+        task.wait(0.1)
     end
 
-    local flat = top.Position - start.Position
-    flat = Vector3.new(flat.X, 0, flat.Z)
-    local perp = flat.Magnitude > 0.1
-        and Vector3.new(-flat.Z, 0, flat.X).Unit
-        or Vector3.zero
-    local side = perp
-        * math.min(flat.Magnitude * 0.25, 9)
-        * (math.random() < 0.5 and -1 or 1)
-    local mid = CFrame.new(Vector3.lerp(start.Position, top.Position, 0.5) + side)
-
-    local ok = dragLeg(model, part, start, mid, 14 + math.random(0, 6), 0.8)
-    if ok then
-        ok = dragLeg(model, part, mid, top, 18 + math.random(0, 8), 0.5)
-    end
-
-    for _ = 1, 6 do
-        if not model.Parent then ok = false break end
-        pcall(function() model:PivotTo(top) end)
+    -- one clean pass, no wobble, no camera follow
+    local dist = (goal - start.Position).Magnitude
+    local steps = math.clamp(math.floor(dist / 2.5), 10, 36)
+    for i = 1, steps do
+        if not model.Parent then
+            busy[model] = nil
+            return false
+        end
+        local a = i / steps
+        local eased = a * a * (3 - 2 * a)
+        pcall(function()
+            model:PivotTo(CFrame.new(Vector3.lerp(start.Position, goal, eased)) * rot)
+        end)
         Drag:FireServer(model)
-        task.wait(0.08)
+        task.wait(0.03)
     end
+
+    pcall(function() model:PivotTo(CFrame.new(goal) * rot) end)
+    Drag:FireServer(model)
+    task.wait(0.08)
 
     busy[model] = nil
-    return ok ~= false
+    return true
 end
 
 -- // core ----------------------------------------------------
@@ -627,7 +610,7 @@ local function buyOne(name)
         return false
     end
 
-    say("Dragging " .. name .. " to the counter...")
+    say("Hauling " .. name .. " to the counter...")
     if not dragToCounter(storeItem, counter) then
         say("Couldn't grab " .. name .. ".")
         notify("Couldn't pick the item up.")
@@ -635,13 +618,11 @@ local function buyOne(name)
     end
 
     local settle = 0
-    while not itemOnCounter(storeItem, counter) and settle < 20 do
+    while not itemOnCounter(storeItem, counter) and settle < 12 do
         if not storeItem.Parent then break end
-        pcall(function()
-            storeItem:PivotTo(CFrame.new(counter.Position + Vector3.new(0, 3, 0)))
-        end)
+        placeOnCounter(storeItem, counter)
         settle = settle + 1
-        task.wait(0.1)
+        task.wait(0.08)
     end
     if not itemOnCounter(storeItem, counter) then
         say("Item wouldn't sit on the counter.")
@@ -753,7 +734,6 @@ local function grabLoose()
     notify(("Hauling %d loose item(s) to your plot."):format(#targets))
 
     for _, model in ipairs(targets) do
-        local target = plotCF()
         enqueue(function() snapHome(model) end)
     end
 end
@@ -900,10 +880,22 @@ local list = mk("ScrollingFrame", {
     BackgroundColor3 = Color3.fromRGB(21, 22, 25),
     BorderSizePixel = 0,
     ScrollBarThickness = 4,
-    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ScrollingDirection = Enum.ScrollingDirection.Y,
     CanvasSize = UDim2.new(),
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
+
+local emptyLbl = mk("TextLabel", {
+    Size = UDim2.new(1, -16, 0, 210),
+    Position = UDim2.fromOffset(8, 0),
+    BackgroundTransparency = 1,
+    Text = "",
+    Font = Enum.Font.Gotham,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(120, 122, 126),
+    TextWrapped = true,
+    Visible = false,
+}, list)
 
 local diag = mk("TextLabel", {
     Size = UDim2.new(1, -20, 0, 14),
@@ -916,72 +908,6 @@ local diag = mk("TextLabel", {
     TextXAlignment = Enum.TextXAlignment.Left,
 }, panel)
 
-local itemBtns = {}
-local refreshList
-
-refreshList = function()
-    for _, btn in ipairs(itemBtns) do btn:Destroy() end
-    itemBtns = {}
-
-    local present, rawCount = {}, 0
-    for _, obj in ipairs(Stores:GetDescendants()) do
-        local bn = boxNameOf(obj)
-        if bn then
-            rawCount = rawCount + 1
-            present[norm(bn)] = true
-        end
-        if obj:IsA("Model") then present[norm(obj.Name)] = true end
-    end
-
-    local filter = search.Text:lower()
-    local names = {}
-
-    for _, info in ipairs(ItemInfo:GetChildren()) do
-        local n = info:FindFirstChild("ItemName")
-        local name = n and n.Value or info.Name
-        local price = info:FindFirstChild("Price")
-        if name and price and present[norm(name)] then
-            local affordable = price.Value <= money()
-            if (not State.affordable or affordable)
-                and (filter == "" or name:lower():find(filter, 1, true)) then
-                table.insert(names, name)
-            end
-        end
-    end
-    table.sort(names)
-
-    for i, name in ipairs(names) do
-        local price = priceOf(name)
-        local short = (price or 0) > money()
-        local btn = mk("TextButton", {
-            Size = UDim2.new(1, -8, 0, 24),
-            Position = UDim2.fromOffset(4, (i - 1) * 26 + 4),
-            BackgroundColor3 = (State.item == name)
-                and Color3.fromRGB(38, 66, 46)
-                or Color3.fromRGB(30, 32, 35),
-            BorderSizePixel = 0,
-            Text = ("  %s   ·   $%s%s"):format(
-                name, price and tostring(price) or "?",
-                short and ("   -$" .. tostring((price or 0) - money())) or ""),
-            Font = Enum.Font.Gotham,
-            TextSize = 11,
-            TextColor3 = short
-                and Color3.fromRGB(200, 150, 150)
-                or Color3.fromRGB(215, 216, 219),
-            TextXAlignment = Enum.TextXAlignment.Left,
-        }, list)
-        mk("UICorner", { CornerRadius = UDim.new(0, 5) }, btn)
-        table.insert(itemBtns, btn)
-        btn.MouseButton1Click:Connect(function()
-            State.item = name
-            refreshList()
-        end)
-    end
-
-    list.CanvasSize = UDim2.fromOffset(0, #names * 26 + 8)
-    diag.Text = ("%d on shelves · %d shown"):format(rawCount, #names)
-end
-
 local selLbl = mk("TextLabel", {
     Size = UDim2.new(1, -20, 0, 18),
     Position = UDim2.fromOffset(10, 300),
@@ -993,6 +919,159 @@ local selLbl = mk("TextLabel", {
     TextXAlignment = Enum.TextXAlignment.Left,
 }, panel)
 
+-- // list ----------------------------------------------------
+local rows = {}
+local rowCount = 0
+local presentSet = {}
+local presentAt = 0
+
+local ROW_H = 26
+local ROW_BG      = Color3.fromRGB(30, 32, 35)
+local ROW_BG_HOV  = Color3.fromRGB(38, 41, 45)
+local ROW_BG_SEL  = Color3.fromRGB(38, 66, 46)
+
+local function rebuildPresence()
+    local set = {}
+    local function mark(container)
+        for _, obj in ipairs(container:GetDescendants()) do
+            local bn = boxNameOf(obj)
+            if bn then set[norm(bn)] = true end
+            local cand = candidate(obj)
+            if cand and partOf(cand) then set[norm(cand.Name)] = true end
+        end
+    end
+    mark(ShopItems)
+    for _, store in ipairs(Stores:GetChildren()) do
+        if store ~= ShopItems then mark(store) end
+    end
+    presentSet = set
+    presentAt = os.clock()
+end
+
+local refreshList
+
+local function makeRow(name)
+    local btn = mk("TextButton", {
+        Size = UDim2.new(1, -8, 0, ROW_H - 2),
+        BackgroundColor3 = ROW_BG,
+        BorderSizePixel = 0,
+        Text = "  " .. name,
+        Font = Enum.Font.Gotham,
+        TextSize = 11,
+        TextColor3 = Color3.fromRGB(215, 216, 219),
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Visible = false,
+    }, list)
+    mk("UICorner", { CornerRadius = UDim.new(0, 5) }, btn)
+
+    btn.MouseButton1Click:Connect(function()
+        State.item = (State.item == name) and nil or name
+        refreshList()
+    end)
+    btn.MouseEnter:Connect(function()
+        if State.item ~= name then btn.BackgroundColor3 = ROW_BG_HOV end
+    end)
+    btn.MouseLeave:Connect(function()
+        if State.item ~= name then btn.BackgroundColor3 = ROW_BG end
+    end)
+
+    rows[name] = btn
+    rowCount = rowCount + 1
+    return btn
+end
+
+refreshList = function()
+    if not gui.Parent then return end
+    if os.clock() - presentAt > 1.2 then rebuildPresence() end
+
+    local filter = search.Text:lower()
+    filter = filter:gsub("^%s+", ""):gsub("%s+$", "")
+    local purse = money()
+
+    local afford, short = {}, {}
+    local onShelf = 0
+
+    for _, info in ipairs(ItemInfo:GetChildren()) do
+        local n = info:FindFirstChild("ItemName")
+        local name = n and n.Value or info.Name
+        local price = info:FindFirstChild("Price")
+        if type(name) == "string" and name ~= "" and price and presentSet[norm(name)] then
+            onShelf = onShelf + 1
+            if filter == "" or name:lower():find(filter, 1, true) then
+                local entry = { name = name, price = price.Value }
+                if price.Value <= purse then
+                    table.insert(afford, entry)
+                else
+                    table.insert(short, entry)
+                end
+            end
+        end
+    end
+
+    local function byName(a, b) return a.name < b.name end
+    table.sort(afford, byName)
+    table.sort(short, byName)
+
+    local names = {}
+    for _, e in ipairs(afford) do table.insert(names, e) end
+    if not State.affordable then
+        for _, e in ipairs(short) do table.insert(names, e) end
+    end
+
+    local shown = {}
+    for i, entry in ipairs(names) do
+        local name, price = entry.name, entry.price
+        local short_ = price > purse
+        local btn = rows[name] or makeRow(name)
+        shown[name] = true
+
+        btn.Visible = true
+        btn.Position = UDim2.fromOffset(4, (i - 1) * ROW_H + 4)
+        btn.BackgroundColor3 = (State.item == name) and ROW_BG_SEL or ROW_BG
+        btn.TextColor3 = short_ and Color3.fromRGB(205, 150, 150)
+            or (State.item == name) and Color3.fromRGB(210, 255, 218)
+            or Color3.fromRGB(215, 216, 219)
+        btn.Text = short_
+            and ("  %s   ·   $%d   ·   need $%d"):format(name, price, price - purse)
+            or  ("  %s   ·   $%d"):format(name, price)
+    end
+
+    for name, btn in pairs(rows) do
+        if not shown[name] then btn.Visible = false end
+    end
+
+    list.CanvasSize = UDim2.fromOffset(0, #names * ROW_H + 8)
+
+    if #names == 0 then
+        emptyLbl.Visible = true
+        if onShelf == 0 then
+            emptyLbl.Text = "No items on the shelves right now."
+        elseif filter ~= "" then
+            emptyLbl.Text = ("Nothing matching \"%s\"."):format(filter)
+        elseif State.affordable then
+            emptyLbl.Text = "Nothing on the shelves you can afford."
+        else
+            emptyLbl.Text = "No items available."
+        end
+    else
+        emptyLbl.Visible = false
+    end
+
+    diag.Text = ("%d on shelves · %d shown · %d cached"):format(onShelf, #names, rowCount)
+
+    if rowCount > 320 then
+        for name, btn in pairs(rows) do
+            if not shown[name] and State.item ~= name then
+                btn:Destroy()
+                rows[name] = nil
+                rowCount = rowCount - 1
+            end
+        end
+    end
+end
+
+-- // controls ------------------------------------------------
 local amountBox = mk("TextBox", {
     Size = UDim2.fromOffset(46, 26),
     Position = UDim2.fromOffset(10, 322),
@@ -1051,7 +1130,10 @@ local refreshBtn = mk("TextButton", {
     TextColor3 = Color3.fromRGB(200, 201, 204),
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, refreshBtn)
-refreshBtn.MouseButton1Click:Connect(refreshList)
+refreshBtn.MouseButton1Click:Connect(function()
+    presentAt = 0
+    refreshList()
+end)
 
 toggle("AFFORDABLE", "affordable", UDim2.fromOffset(164, 354), true)
 
@@ -1186,6 +1268,8 @@ reopen.MouseButton1Click:Connect(function()
 end)
 
 search:GetPropertyChangedSignal("Text"):Connect(refreshList)
+
+rebuildPresence()
 refreshList()
 
 local function destroy()
@@ -1198,17 +1282,30 @@ end
 closeBtn.MouseButton1Click:Connect(destroy)
 getgenv().LT2Haul = { destroy = destroy }
 
+local lastMoney = -1
 task.spawn(function()
     while gui.Parent do
-        moneyLbl.Text = "$" .. tostring(money())
-        selLbl.Text = "Selected: " .. (State.item or "none")
+        local m = money()
+        moneyLbl.Text = "$" .. tostring(m)
+
+        local sel = State.item or "none"
+        if State.item and not presentSet[norm(State.item)] then
+            sel = sel .. "  (off shelf)"
+        end
+        selLbl.Text = "Selected: " .. sel
+
+        if m ~= lastMoney then
+            lastMoney = m
+            refreshList()
+        end
+
         task.wait(0.5)
     end
 end)
 
 task.spawn(function()
     while gui.Parent do
-        task.wait(5)
+        task.wait(2)
         if not State.running then refreshList() end
     end
 end)
