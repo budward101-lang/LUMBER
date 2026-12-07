@@ -1,17 +1,16 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v2.8
+  LT2 · AUTO BUY & HAUL  v2.9
   ------------------------------------------------------------
-  • Stand distance scales with item size; you stand between the
-    item and the counter, never inside it.
-  • Grab retries, then forces the item over and buys anyway.
-  • Stale busy flags self-clear. Pose ops never throw out.
+  • TP the item onto the counter, TP you in front of the NPC,
+    hold E, answer the prompt with "yes", then TP it home.
+  • No drag glide. Placement is instant and re-asserted.
   • Index scans every descendant, names from values AND attributes.
   • "Out" only after exact, containment and word passes all miss.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v2.8"
+local VERSION = "v2.9"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -20,6 +19,7 @@ end
 local Players = game:GetService("Players")
 local RS      = game:GetService("ReplicatedStorage")
 local player  = Players.LocalPlayer
+local VIM     = game:GetService("VirtualInputManager")
 
 local Interaction   = RS:WaitForChild("Interaction")
 local Drag          = Interaction:WaitForChild("ClientIsDragging")
@@ -31,6 +31,9 @@ local PromptChat    = NPCDialog:WaitForChild("PromptChat")
 local ItemInfo      = RS:WaitForChild("ClientItemInfo")
 local Notices       = RS:WaitForChild("Notices")
 local SendNotice    = Notices:WaitForChild("SendUserNotice")
+
+local chatEvents  = RS:FindFirstChild("DefaultChatSystemChatEvents")
+local sayRequest  = chatEvents and chatEvents:FindFirstChild("SayMessageRequest")
 
 local Stores       = workspace:WaitForChild("Stores")
 local ShopItems    = Stores:WaitForChild("ShopItems")
@@ -48,7 +51,23 @@ local busy  = {}
 local queue = {}
 local working = false
 
--- // remote shims --------------------------------------------
+-- // input ---------------------------------------------------
+local function pressE(hold)
+    local dur = hold or 0.45
+
+    local ok = pcall(function()
+        VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+    end)
+    if not ok then pcall(function() keypress(0x45) end) end
+
+    task.wait(dur)
+
+    local ok2 = pcall(function()
+        VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+    end)
+    if not ok2 then pcall(function() keyrelease(0x45) end) end
+end
+
 local function fireDrag(host)
     pcall(function()
         if Drag.FireServer then
@@ -556,7 +575,7 @@ local function counterSpot(counter, cashier)
     local size = counter.Size
 
     local half = math.abs(dir.X) * size.X * 0.5 + math.abs(dir.Z) * size.Z * 0.5
-    local spot = counter.Position + dir * (half + 3.2)
+    local spot = counter.Position + dir * (half + 3)
 
     local params = RaycastParams.new()
     params.FilterType = RAY_EXCLUDE
@@ -572,28 +591,6 @@ local function counterSpot(counter, cashier)
     return CFrame.lookAt(Vector3.new(spot.X, y, spot.Z), target)
 end
 
-local function walkTo(goal)
-    local hrp = rootOf()
-    if not hrp then return false end
-
-    local from = hrp.CFrame
-    local steps = math.clamp(math.floor((goal.Position - from.Position).Magnitude / 6), 3, 10)
-    for i = 1, steps do
-        local r = rootOf()
-        if not r then return false end
-        local a = i / steps
-        local eased = a * a * (3 - 2 * a)
-        local pos = Vector3.lerp(from.Position, goal.Position, eased)
-        local cf = CFrame.lookAt(
-            Vector3.new(pos.X, pos.Y, pos.Z),
-            goal.Position + goal.LookVector * 10
-        )
-        pcall(function() player.Character:PivotTo(cf) end)
-        task.wait(0.06)
-    end
-    return true
-end
-
 local function standAtCounter(counter, cashier)
     local hrp = rootOf()
     if not hrp then return false end
@@ -604,8 +601,8 @@ local function standAtCounter(counter, cashier)
 
     for attempt = 1, 3 do
         if not rootOf() then return false end
-        walkTo(goal)
-        task.wait(0.12)
+        tp(goal)
+        task.wait(0.18)
 
         local r = rootOf()
         if r then
@@ -627,7 +624,7 @@ local function standAtCounter(counter, cashier)
             end
         end
 
-        goal = counterSpot(counter, cashier) + dir * (attempt * 1.6)
+        goal = counterSpot(counter, cashier) + dir * (attempt * 1.5)
         task.wait(0.1)
     end
 
@@ -639,7 +636,7 @@ local function itemOnCounter(host, counter)
     if not p then return false end
     local flat = p.Position - counter.Position
     flat = Vector3.new(flat.X, 0, flat.Z)
-    return flat.Magnitude < 8 and math.abs(p.Position.Y - counter.Position.Y) < 8
+    return flat.Magnitude < 9 and math.abs(p.Position.Y - counter.Position.Y) < 9
 end
 
 local function placeOnCounter(host, counter)
@@ -651,91 +648,31 @@ local function placeOnCounter(host, counter)
     setPose(host, CFrame.new(counter.Position + Vector3.new(0, 3, 0)) * rot)
 end
 
--- // standing beside an item ---------------------------------
--- stands on the far side from the counter, outside the item's
--- own footprint, so big gifts don't swallow the character
-local function standBeside(part, counter)
-    local away = part.Position - counter.Position
-    away = Vector3.new(away.X, 0, away.Z)
-    if away.Magnitude < 0.2 then
-        local hrp = rootOf()
-        away = hrp and (hrp.Position - part.Position) or Vector3.new(0, 0, 1)
-        away = Vector3.new(away.X, 0, away.Z)
-    end
-    if away.Magnitude < 0.2 then away = Vector3.new(0, 0, 1) end
-    away = away.Unit
-
-    local size = part.Size
-    local reach = math.clamp(
-        math.max(size.X, size.Y, size.Z) * 0.6 + 3.5,
-        3.5, 12
-    )
-
-    local spot = part.Position + away * reach
-    local goal = CFrame.lookAt(
-        Vector3.new(spot.X, part.Position.Y + 2, spot.Z),
-        part.Position
-    )
-
-    for _ = 1, 2 do
-        tp(goal)
-        task.wait(0.12)
-        local r = rootOf()
-        if r and (r.Position - spot).Magnitude < reach + 4 then
-            return true
-        end
-    end
-    return false
-end
-
--- // dragging: one reach, one straight glide ------------------
-local function dragToCounter(host, counter)
+-- // put the item on the counter ------------------------------
+local function putOnCounter(host, counter)
     host = resolve(host)
     if not host then return false end
 
-    busy[host] = nil
-    busy[host] = true
+    local part = partOf(host)
+    if not part then return false end
+    if host:IsA("Model") then pcall(function() host.PrimaryPart = part end) end
 
-    local ok = false
-    pcall(function()
-        local part = partOf(host)
-        if not part then return end
-        if host:IsA("Model") then pcall(function() host.PrimaryPart = part end) end
+    fireDrag(host)
+    task.wait(0.08)
+    placeOnCounter(host, counter)
+    fireDrag(host)
+    task.wait(0.08)
+    placeOnCounter(host, counter)
+    fireDrag(host)
+    task.wait(0.12)
 
-        local start = getPose(host)
-        if not start then return end
-
-        local goal = counter.Position + Vector3.new(0, 3, 0)
-        local rot = start - start.Position
-
-        standBeside(part, counter)
+    for _ = 1, 6 do
+        if itemOnCounter(host, counter) then break end
+        placeOnCounter(host, counter)
         task.wait(0.1)
+    end
 
-        for _ = 1, 3 do
-            fireDrag(host)
-            task.wait(0.12)
-        end
-
-        local dist = (goal - start.Position).Magnitude
-        local steps = math.clamp(math.floor(dist / 3), 8, 28)
-        for i = 1, steps do
-            if not host.Parent then break end
-            local a = i / steps
-            local eased = a * a * (3 - 2 * a)
-            setPose(host, CFrame.new(Vector3.lerp(start.Position, goal, eased)) * rot)
-            fireDrag(host)
-            task.wait(0.04)
-        end
-
-        setPose(host, CFrame.new(goal) * rot)
-        fireDrag(host)
-        task.wait(0.1)
-
-        ok = true
-    end)
-
-    busy[host] = nil
-    return ok
+    return itemOnCounter(host, counter)
 end
 
 -- // core ----------------------------------------------------
@@ -751,10 +688,10 @@ local function snapHome(host)
     local target = plotCF()
     if not target then return end
 
-    for _ = 1, 3 do
+    for _ = 1, 4 do
         if not host.Parent then break end
         setPose(host, target)
-        task.wait(0.1)
+        task.wait(0.08)
     end
 
     local plot = getPlot()
@@ -763,31 +700,22 @@ local function snapHome(host)
     end
 end
 
-local function verbsFrom(payload)
-    local out = {}
-    local function walk(v, depth)
-        if depth > 5 then return end
-        if typeof(v) == "string" then
-            local low = v:lower()
-            if low:find("confirm", 1, true) or low:find("buy", 1, true)
-                or low:find("purchase", 1, true) or low:find("yes", 1, true) then
-                table.insert(out, v)
-            end
-        elseif typeof(v) == "table" then
-            for k, sub in pairs(v) do
-                if typeof(k) == "string" then walk(k, depth + 1) end
-                walk(sub, depth + 1)
-            end
-        end
+-- // answering the prompt ------------------------------------
+local function answerYes(cashier, dialog, cycle)
+    local payload = { Character = cashier, Name = cashier.Name, ID = idFor(cashier) }
+
+    pcall(function() PlayerChatted:InvokeServer(payload, "yes") end)
+    pcall(function() PlayerChatted:InvokeServer(payload, "Yes") end)
+    if dialog then
+        pcall(function() PlayerChatted:InvokeServer(payload, dialog) end)
     end
-    walk(payload, 0)
-    return out
+
+    if sayRequest and (cycle % 3 == 0) then
+        pcall(function() sayRequest:FireServer("yes", "All") end)
+    end
 end
 
-local function chatBuy(cashier, counter, spotCF)
-    local id = idFor(cashier)
-    local asString = { Character = cashier, Name = cashier.Name, ID = id }
-    local asObject = { Character = cashier, Name = cashier, ID = id }
+local function talkAndBuy(cashier, counter, spotCF)
     local result
 
     local conn = PlayerModels.ChildAdded:Connect(function(obj)
@@ -802,55 +730,48 @@ local function chatBuy(cashier, counter, spotCF)
         end)
     end)
 
-    if SetChatting then
-        pcall(function() SetChatting:InvokeServer(1) end)
-        pcall(function() SetChatting:InvokeServer(true) end)
-    end
-
-    local dialog
-    local deadline = os.clock() + 2.5
-    while os.clock() < deadline and not result do
-        local p = lastPrompt
-        if p and p.cashier == cashier and (os.clock() - p.at) < 3 then
-            dialog = p.dialog
-            break
-        end
-        task.wait(0.1)
-    end
-
-    local seen, ordered = {}, {}
-    local function add(v)
-        if type(v) == "string" and v ~= "" and not seen[v] then
-            seen[v] = true
-            table.insert(ordered, v)
-        end
-    end
-    for _, v in ipairs(verbsFrom(dialog)) do add(v) end
-    for _, v in ipairs({ "ConfirmPurchase", "Confirm", "Buy", "Purchase", "Yes" }) do add(v) end
-    if #ordered == 0 then add("Confirm") end
-
-    local i = 0
-    for attempt = 1, 90 do
+    for attempt = 1, 3 do
         if result then break end
 
-        local r = rootOf()
-        if r and spotCF and (r.Position - spotCF.Position).Magnitude > 4 then
-            local _, spot = standAtCounter(counter, cashier)
-            spotCF = spot or spotCF
-            if SetChatting then pcall(function() SetChatting:InvokeServer(1) end) end
+        say(("Talking to the shopkeeper (%d/3)..."):format(attempt))
+        local placed, spot = standAtCounter(counter, cashier)
+        spotCF = spot or spotCF
+        task.wait(0.2)
+
+        if SetChatting then pcall(function() SetChatting:InvokeServer(1) end) end
+        pressE(0.5)
+        task.wait(0.35)
+
+        local dialog
+        local deadline = os.clock() + 3
+        while os.clock() < deadline and not result do
+            local p = lastPrompt
+            if p and p.cashier == cashier and (os.clock() - p.at) < 5 then
+                dialog = p.dialog
+                break
+            end
+            task.wait(0.08)
         end
 
-        i = i % #ordered + 1
-        local verb = ordered[i]
-        local payload = (attempt % 2 == 1) and asString or asObject
+        say("Answering: yes")
+        for cycle = 1, 14 do
+            if result then break end
 
-        pcall(function() PlayerChatted:InvokeServer(payload, verb) end)
+            local r = rootOf()
+            if r and spotCF and (r.Position - spotCF.Position).Magnitude > 4 then
+                local _, again = standAtCounter(counter, cashier)
+                spotCF = again or spotCF
+            end
 
-        if attempt == 12 and dialog then
-            pcall(function() PlayerChatted:InvokeServer(payload, dialog) end)
+            answerYes(cashier, dialog, cycle)
+            task.wait(0.28)
         end
 
-        task.wait(0.25)
+        if not result then
+            task.wait(0.25)
+            pressE(0.4)
+            task.wait(0.4)
+        end
     end
 
     conn:Disconnect()
@@ -858,6 +779,7 @@ local function chatBuy(cashier, counter, spotCF)
         pcall(function() SetChatting:InvokeServer(0) end)
         pcall(function() SetChatting:InvokeServer(false) end)
     end
+
     return result
 end
 
@@ -926,46 +848,14 @@ local function buyOne(name)
         return false
     end
 
-    say("Hauling " .. name .. " to the counter...")
-    local dragged = false
-    for attempt = 1, 2 do
-        if dragToCounter(storeItem, counter) then
-            dragged = true
-            break
-        end
-        task.wait(0.25)
-    end
-
-    if not dragged then
-        say("Grab didn't take — forcing it over.")
-        notify("Grab didn't take, forcing it over anyway.")
-        placeOnCounter(storeItem, counter)
-        task.wait(0.2)
-    else
-        local settle = 0
-        while not itemOnCounter(storeItem, counter) and settle < 10 do
-            if not storeItem.Parent then break end
-            placeOnCounter(storeItem, counter)
-            settle = settle + 1
-            task.wait(0.08)
-        end
-    end
-
-    if not itemOnCounter(storeItem, counter) then
-        placeOnCounter(storeItem, counter)
-        task.wait(0.2)
-    end
-
-    say("Walking to the counter...")
-    local placed, spotCF = standAtCounter(counter, cashier)
-    if not placed then
-        say("Couldn't get in front of the counter.")
-        notify("Couldn't reach the front of the counter.")
+    say("Putting " .. name .. " on the counter...")
+    if not putOnCounter(storeItem, counter) then
+        say("Couldn't place " .. name .. " on the counter.")
+        notify("Couldn't place the item on the counter.")
         return false
     end
 
-    say("Talking to the shopkeeper...")
-    local bought = chatBuy(cashier, counter, spotCF)
+    local bought = talkAndBuy(cashier, counter, nil)
 
     if not bought then
         say("Payment bounced — snapping home anyway.")
@@ -974,15 +864,15 @@ local function buyOne(name)
         return true
     end
 
-    task.wait(0.4)
-    say("Snapping " .. name .. " home...")
+    task.wait(0.3)
+    say("Sending " .. name .. " home...")
     snapHome(bought)
 
     if State.unbox then
         for _ = 1, 5 do
             if not bought.Parent then break end
             fireInteract(bought, "Open box")
-            task.wait(0.35)
+            task.wait(0.3)
         end
     end
 
@@ -1018,7 +908,7 @@ local function grabSelected()
         local part = partOf(obj)
         local counter = part and nearestCounter(part.Position)
         if part and counter then
-            dragToCounter(obj, counter)
+            putOnCounter(obj, counter)
         end
         snapHome(obj)
     end)
