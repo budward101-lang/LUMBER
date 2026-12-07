@@ -1,18 +1,18 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v2.2
+  LT2 · AUTO BUY & HAUL  v2.3
   ------------------------------------------------------------
-  • List shows only items currently on a shelf, unique, sorted,
-    affordable first. AFFORDABLE hides the rest.
-  • Grab: one reach, one clean straight glide, stand at the
-    counter once, chat, pay, snap home. No wiggle, no camera
-    thrashing.
+  • List shows every buyable item in the game. Out-of-stock
+    ones are dimmed and marked "out"; the buyer waits on them.
+  • Character walks to the front face of the counter, squares up
+    to the cashier, chats, pays, then snaps the item home.
+  • Item travel is one straight eased glide. No wobble.
   • Purchase failure still snaps the item home. "GRAB SELECTED"
     skips paying entirely.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v2.2"
+local VERSION = "v2.3"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -38,6 +38,8 @@ local ShopItems    = Stores:WaitForChild("ShopItems")
 local PlayerModels = workspace:WaitForChild("PlayerModels")
 local LogModels    = workspace:WaitForChild("LogModels")
 local Properties   = workspace:WaitForChild("Properties")
+
+local RAY_EXCLUDE = Enum.RaycastFilterType.Exclude or Enum.RaycastFilterType.Blacklist
 
 local State = {
     item = nil, unbox = true, affordable = true,
@@ -323,43 +325,108 @@ local function idFor(cashier)
     return cashierIDs[cashier.Name]
 end
 
--- // positioning ---------------------------------------------
+-- // positioning: front face of the counter -------------------
+-- dir points from the cashier outward, past the counter, into
+-- the customer side.
+local function counterFront(counter, cashier)
+    local dir
+    local npc = cashier and partOf(cashier)
+    if npc then
+        dir = counter.Position - npc.Position
+    else
+        dir = counter.CFrame.LookVector
+    end
+    dir = Vector3.new(dir.X, 0, dir.Z)
+    if dir.Magnitude < 0.05 then
+        dir = counter.CFrame.LookVector
+        dir = Vector3.new(dir.X, 0, dir.Z)
+    end
+    if dir.Magnitude < 0.05 then dir = Vector3.new(0, 0, 1) end
+    return dir.Unit
+end
+
+local function counterSpot(counter, cashier)
+    local dir = counterFront(counter, cashier)
+    local size = counter.Size
+
+    -- how far the counter sticks out along the approach axis
+    local half = math.abs(dir.X) * size.X * 0.5 + math.abs(dir.Z) * size.Z * 0.5
+    local spot = counter.Position + dir * (half + 3.2)
+
+    -- drop it onto the floor
+    local params = RaycastParams.new()
+    params.FilterType = RAY_EXCLUDE
+    params.FilterDescendantsInstances = { player.Character }
+    local hit = workspace:Raycast(spot + Vector3.new(0, 8, 0), Vector3.new(0, -26, 0), params)
+    local y = hit and (hit.Position.Y + 3) or spot.Y
+
+    local npc = cashier and partOf(cashier)
+    local target = npc
+        and Vector3.new(npc.Position.X, y, npc.Position.Z)
+        or Vector3.new(counter.Position.X, y, counter.Position.Z)
+
+    return CFrame.lookAt(Vector3.new(spot.X, y, spot.Z), target)
+end
+
+local function walkTo(goal)
+    local hrp = rootOf()
+    if not hrp then return false end
+
+    local from = hrp.CFrame
+    local steps = math.clamp(math.floor((goal.Position - from.Position).Magnitude / 6), 3, 10)
+    for i = 1, steps do
+        local r = rootOf()
+        if not r then return false end
+        local a = i / steps
+        local eased = a * a * (3 - 2 * a)
+        local pos = Vector3.lerp(from.Position, goal.Position, eased)
+        local cf = CFrame.lookAt(
+            Vector3.new(pos.X, pos.Y, pos.Z),
+            goal.Position + goal.LookVector * 10
+        )
+        pcall(function() player.Character:PivotTo(cf) end)
+        task.wait(0.06)
+    end
+    return true
+end
+
 local function standAtCounter(counter, cashier)
     local hrp = rootOf()
     if not hrp then return false end
 
-    local face = cashier and partOf(cashier)
-    local base = face and face.Position or counter.Position
+    local dir = counterFront(counter, cashier)
+    local goal = counterSpot(counter, cashier)
+    local npc = cashier and partOf(cashier)
 
-    local away = counter.Position - base
-    away = Vector3.new(away.X, 0, away.Z)
-    if away.Magnitude < 0.1 then
-        away = hrp.Position - counter.Position
-        away = Vector3.new(away.X, 0, away.Z)
-    end
-    if away.Magnitude < 0.1 then away = Vector3.new(0, 0, 1) end
-    away = away.Unit
-
-    local y = hrp.Position.Y
-    local spot = counter.Position + away * 5
-    local goal = CFrame.lookAt(
-        Vector3.new(spot.X, y, spot.Z),
-        Vector3.new(base.X, counter.Position.Y + 2, base.Z)
-    )
-
-    for _ = 1, 2 do
+    for attempt = 1, 3 do
         if not rootOf() then return false end
-        pcall(function()
-            player.Character:PivotTo(goal)
-            local r = rootOf()
-            if r then r.CFrame = goal end
-        end)
-        task.wait(0.15)
+        walkTo(goal)
+        task.wait(0.12)
+
         local r = rootOf()
-        if r and (r.Position - goal.Position).Magnitude < 4 then
-            return true, goal
+        if r then
+            local flat = r.Position - counter.Position
+            flat = Vector3.new(flat.X, 0, flat.Z)
+            local gap = flat.Magnitude
+            local front = gap > 0.01 and flat.Unit:Dot(dir) or 0
+            local nearNPC = not npc or (r.Position - npc.Position).Magnitude < 14
+
+            if front > 0.35 and gap > 2 and gap < 9 and nearNPC then
+                if npc then
+                    local look = CFrame.lookAt(
+                        r.Position,
+                        Vector3.new(npc.Position.X, r.Position.Y, npc.Position.Z)
+                    )
+                    pcall(function() player.Character:PivotTo(look) end)
+                end
+                return true, goal
+            end
         end
+
+        goal = counterSpot(counter, cashier) + dir * (attempt * 1.6)
+        task.wait(0.1)
     end
+
     return false, goal
 end
 
@@ -381,7 +448,7 @@ local function placeOnCounter(model, counter)
     end)
 end
 
--- // dragging (one reach, one straight glide) -----------------
+-- // dragging: one reach, one straight glide ------------------
 local function dragToCounter(model, counter)
     if busy[model] then return false end
     local part = partOf(model)
@@ -394,7 +461,6 @@ local function dragToCounter(model, counter)
     local goal = counter.Position + Vector3.new(0, 3, 0)
     local rot = start - start.Position
 
-    -- reach in and take hold
     tp(CFrame.new(part.Position + Vector3.new(0, 4, 4)))
     task.wait(0.12)
     for _ = 1, 2 do
@@ -402,7 +468,6 @@ local function dragToCounter(model, counter)
         task.wait(0.1)
     end
 
-    -- one clean pass, no wobble, no camera follow
     local dist = (goal - start.Position).Magnitude
     local steps = math.clamp(math.floor(dist / 2.5), 10, 36)
     for i = 1, steps do
@@ -521,8 +586,9 @@ local function chatBuy(cashier, counter, spotCF)
         if result then break end
 
         local r = rootOf()
-        if r and spotCF and (r.Position - spotCF.Position).Magnitude > 6 then
-            standAtCounter(counter, cashier)
+        if r and spotCF and (r.Position - spotCF.Position).Magnitude > 4 then
+            local _, spot = standAtCounter(counter, cashier)
+            spotCF = spot or spotCF
             if SetChatting then pcall(function() SetChatting:InvokeServer(1) end) end
         end
 
@@ -575,7 +641,7 @@ local function buyOne(name)
             return true
         end
 
-        say(("%s sold out — waiting..."):format(name))
+        say(("%s out of stock — waiting..."):format(name))
         for _ = 1, 300 do
             if not State.running then break end
             task.wait(0.1)
@@ -630,11 +696,11 @@ local function buyOne(name)
         return false
     end
 
-    say("Stepping up to the counter...")
+    say("Walking to the counter...")
     local placed, spotCF = standAtCounter(counter, cashier)
     if not placed then
-        say("Couldn't get into position.")
-        notify("Couldn't reach the counter.")
+        say("Couldn't get in front of the counter.")
+        notify("Couldn't reach the front of the counter.")
         return false
     end
 
@@ -865,7 +931,7 @@ local search = mk("TextBox", {
     Position = UDim2.fromOffset(10, 42),
     BackgroundColor3 = Color3.fromRGB(26, 28, 31),
     BorderSizePixel = 0,
-    PlaceholderText = "Search items...",
+    PlaceholderText = "Search all buyable items...",
     Text = "",
     Font = Enum.Font.Gotham,
     TextSize = 12,
@@ -886,8 +952,8 @@ local list = mk("ScrollingFrame", {
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
 
 local emptyLbl = mk("TextLabel", {
-    Size = UDim2.new(1, -16, 0, 210),
-    Position = UDim2.fromOffset(8, 0),
+    Size = UDim2.new(1, -16, 0, 60),
+    Position = UDim2.fromOffset(8, 8),
     BackgroundTransparency = 1,
     Text = "",
     Font = Enum.Font.Gotham,
@@ -989,52 +1055,64 @@ refreshList = function()
     filter = filter:gsub("^%s+", ""):gsub("%s+$", "")
     local purse = money()
 
-    local afford, short = {}, {}
-    local onShelf = 0
+    -- every buyable item in the game, bucketed by availability
+    local groups = { {}, {}, {}, {} }
+    local total, onShelf = 0, 0
 
     for _, info in ipairs(ItemInfo:GetChildren()) do
         local n = info:FindFirstChild("ItemName")
         local name = n and n.Value or info.Name
         local price = info:FindFirstChild("Price")
-        if type(name) == "string" and name ~= "" and price and presentSet[norm(name)] then
-            onShelf = onShelf + 1
+        if type(name) == "string" and name ~= "" and price and price.Value then
+            total = total + 1
+            local shelf = presentSet[norm(name)] and true or false
+            if shelf then onShelf = onShelf + 1 end
+
             if filter == "" or name:lower():find(filter, 1, true) then
-                local entry = { name = name, price = price.Value }
-                if price.Value <= purse then
-                    table.insert(afford, entry)
-                else
-                    table.insert(short, entry)
-                end
+                local short_ = price.Value > purse
+                local bucket = (short_ and 3 or 1) + (shelf and 0 or 1)
+                table.insert(groups[bucket], {
+                    name = name,
+                    price = price.Value,
+                    shelf = shelf,
+                    short = short_,
+                })
             end
         end
     end
 
     local function byName(a, b) return a.name < b.name end
-    table.sort(afford, byName)
-    table.sort(short, byName)
+    for _, g in ipairs(groups) do table.sort(g, byName) end
 
     local names = {}
-    for _, e in ipairs(afford) do table.insert(names, e) end
-    if not State.affordable then
-        for _, e in ipairs(short) do table.insert(names, e) end
+    for i, g in ipairs(groups) do
+        if i <= 2 or not State.affordable then
+            for _, e in ipairs(g) do table.insert(names, e) end
+        end
     end
 
     local shown = {}
     for i, entry in ipairs(names) do
-        local name, price = entry.name, entry.price
-        local short_ = price > purse
+        local name = entry.name
         local btn = rows[name] or makeRow(name)
         shown[name] = true
+
+        local label = ("  %s   ·   $%d"):format(name, entry.price)
+        if entry.short then
+            label = label .. ("   ·   need $%d"):format(entry.price - purse)
+        end
+        if not entry.shelf then
+            label = label .. "   ·   out"
+        end
 
         btn.Visible = true
         btn.Position = UDim2.fromOffset(4, (i - 1) * ROW_H + 4)
         btn.BackgroundColor3 = (State.item == name) and ROW_BG_SEL or ROW_BG
-        btn.TextColor3 = short_ and Color3.fromRGB(205, 150, 150)
+        btn.Text = label
+        btn.TextColor3 = entry.short and Color3.fromRGB(205, 150, 150)
+            or not entry.shelf and Color3.fromRGB(140, 142, 146)
             or (State.item == name) and Color3.fromRGB(210, 255, 218)
             or Color3.fromRGB(215, 216, 219)
-        btn.Text = short_
-            and ("  %s   ·   $%d   ·   need $%d"):format(name, price, price - purse)
-            or  ("  %s   ·   $%d"):format(name, price)
     end
 
     for name, btn in pairs(rows) do
@@ -1045,22 +1123,20 @@ refreshList = function()
 
     if #names == 0 then
         emptyLbl.Visible = true
-        if onShelf == 0 then
-            emptyLbl.Text = "No items on the shelves right now."
+        if total == 0 then
+            emptyLbl.Text = "No buyable items found in this game."
         elseif filter ~= "" then
             emptyLbl.Text = ("Nothing matching \"%s\"."):format(filter)
-        elseif State.affordable then
-            emptyLbl.Text = "Nothing on the shelves you can afford."
         else
-            emptyLbl.Text = "No items available."
+            emptyLbl.Text = "Nothing you can afford right now."
         end
     else
         emptyLbl.Visible = false
     end
 
-    diag.Text = ("%d on shelves · %d shown · %d cached"):format(onShelf, #names, rowCount)
+    diag.Text = ("%d buyable · %d on shelves · %d shown"):format(total, onShelf, #names)
 
-    if rowCount > 320 then
+    if rowCount > 420 then
         for name, btn in pairs(rows) do
             if not shown[name] and State.item ~= name then
                 btn:Destroy()
@@ -1290,7 +1366,7 @@ task.spawn(function()
 
         local sel = State.item or "none"
         if State.item and not presentSet[norm(State.item)] then
-            sel = sel .. "  (off shelf)"
+            sel = sel .. "  (out of stock)"
         end
         selLbl.Text = "Selected: " .. sel
 
