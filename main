@@ -1,16 +1,17 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v1.3
+  LT2 · AUTO BUY & HAUL  v1.4
   ------------------------------------------------------------
-  • Every purchasable item in the game is listed. Sold-out
-    items are marked and waited on instead of hidden.
+  • Every purchasable item is listed. Sold-out items are marked,
+    waited on, and searched for on the ground.
   • Picks items off the shelf, drops them on the counter, pays
     the cashier, then drags the purchase onto your plot.
+  • If the purchase doesn't register, the item is hauled home
+    anyway. "GRAB SELECTED" skips paying entirely.
   • "GRAB ALL LOOSE" hauls your loose logs / nearby drops home.
-  • AUTO HAUL brings anything you come to own to your plot.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v1.3"
+local VERSION = "v1.4"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -141,26 +142,90 @@ local function enqueue(fn)
     end)
 end
 
--- // item data ----------------------------------------------
-local function itemNameOf(info)
-    local n = info:FindFirstChild("ItemName")
-    return n and n.Value or info.Name
+-- // name matching ------------------------------------------
+local function norm(s)
+    return (tostring(s):lower():gsub("[%s_%-%./]", ""))
+end
+
+local function boxNameOf(obj)
+    for _, key in ipairs({ "BoxItemName", "ItemName", "PurchasedBoxItemName" }) do
+        local v = obj:FindFirstChild(key)
+        if v and typeof(v.Value) == "string" and v.Value ~= "" then
+            return v.Value
+        end
+    end
+    return nil
+end
+
+local function score(obj, target)
+    local t = norm(target)
+    if t == "" then return 0 end
+    local bn = boxNameOf(obj)
+    if bn and norm(bn) == t then return 3 end
+    local n = norm(obj.Name)
+    if n == t then return 2 end
+    if #n >= #t and n:sub(1, #t) == t then return 1 end
+    return 0
+end
+
+local function candidate(obj)
+    if obj:IsA("Model") then return obj end
+    if obj:IsA("BasePart") then
+        local parent = obj.Parent
+        if parent and parent:IsA("Model") and parent ~= ShopItems then
+            return parent
+        end
+    end
+    return nil
+end
+
+local function scan(container, target, best, bestScore)
+    for _, obj in ipairs(container:GetDescendants()) do
+        local cand = candidate(obj)
+        if cand and partOf(cand) then
+            local s = score(obj, target)
+            if s > 0 and s > bestScore then
+                best, bestScore = cand, s
+            end
+        end
+    end
+    return best, bestScore
+end
+
+local function findStoreItem(name)
+    local best, bestScore = nil, 0
+    best, bestScore = scan(ShopItems, name, best, bestScore)
+    if bestScore == 3 then return best end
+
+    for _, store in ipairs(Stores:GetChildren()) do
+        if store ~= ShopItems then
+            best, bestScore = scan(store, name, best, bestScore)
+        end
+    end
+    return best
+end
+
+local function findLoose(name)
+    local best, bestScore = nil, 0
+    for _, container in ipairs({ PlayerModels, LogModels }) do
+        for _, obj in ipairs(container:GetChildren()) do
+            local owner = obj:FindFirstChild("Owner")
+            local part = partOf(obj)
+            if part and owner and (owner.Value == nil or owner.Value == player) then
+                local s = score(obj, name)
+                if s > bestScore then
+                    best, bestScore = obj, s
+                end
+            end
+        end
+    end
+    return best
 end
 
 local function priceOf(name)
     local info = ItemInfo:FindFirstChild(name)
     local price = info and info:FindFirstChild("Price")
     return price and price.Value
-end
-
-local function findStoreItem(name)
-    for _, obj in ipairs(ShopItems:GetChildren()) do
-        local box = obj:FindFirstChild("BoxItemName")
-        if box and box.Value == name and obj.PrimaryPart then
-            return obj
-        end
-    end
-    return nil
 end
 
 -- // counter + cashier resolution ----------------------------
@@ -220,6 +285,14 @@ local function idFor(cashier)
 end
 
 -- // core: buy one, haul it, unbox ---------------------------
+local function haulHome(model)
+    dragTo(model, plotCF(), 20)
+    local plot = getPlot()
+    if plot then
+        tp(CFrame.new(plot.OriginSquare.Position + Vector3.new(0, 6, 0)))
+    end
+end
+
 local function buyOne(name)
     if not getPlot() then
         notify("You need a plot first.")
@@ -234,6 +307,13 @@ local function buyOne(name)
 
     local storeItem = findStoreItem(name)
     if not storeItem then
+        local loose = findLoose(name)
+        if loose then
+            notify(("%s isn't on a shelf — fetching the loose one."):format(name))
+            haulHome(loose)
+            return true
+        end
+
         notify(("%s is sold out, waiting for restock..."):format(name))
         for _ = 1, 300 do
             if not State.running and not State.loopBuy then break end
@@ -242,13 +322,19 @@ local function buyOne(name)
             if storeItem then break end
         end
     end
+
     if not storeItem then
-        notify(("%s never restocked."):format(name))
+        notify(("%s never showed up."):format(name))
         return false
     end
 
-    local pos = storeItem.PrimaryPart.Position
-    local counter = nearestCounter(pos)
+    local part = partOf(storeItem)
+    if not part then
+        notify("Couldn't find a part to grab on " .. name .. ".")
+        return false
+    end
+
+    local counter = nearestCounter(part.Position)
     if not counter then
         notify("No counter found.")
         return false
@@ -260,7 +346,7 @@ local function buyOne(name)
         return false
     end
 
-    tp(CFrame.new(pos + Vector3.new(0, 5, 4)))
+    tp(CFrame.new(part.Position + Vector3.new(0, 5, 4)))
     task.wait(0.35)
 
     if not dragTo(storeItem, CFrame.new(counter.Position + Vector3.new(0, 3, 0)), 16) then
@@ -292,17 +378,13 @@ local function buyOne(name)
     if SetChatting then pcall(function() SetChatting:InvokeServer(0) end) end
 
     if not bought then
-        notify("Purchase didn't register. Try again.")
-        return false
+        notify("Purchase didn't register — hauling it home anyway.")
+        haulHome(storeItem)
+        return true
     end
 
     task.wait(0.4)
-    dragTo(bought, plotCF(), 22)
-
-    local plot = getPlot()
-    if plot then
-        tp(CFrame.new(plot.OriginSquare.Position + Vector3.new(0, 6, 0)))
-    end
+    haulHome(bought)
 
     if State.unbox then
         for _ = 1, 5 do
@@ -313,6 +395,27 @@ local function buyOne(name)
     end
 
     return true
+end
+
+-- // grab selected (no paying) -------------------------------
+local function grabSelected()
+    if not State.item then
+        notify("Pick an item first.")
+        return
+    end
+    if not getPlot() then
+        notify("You need a plot first.")
+        return
+    end
+
+    local obj = findStoreItem(State.item) or findLoose(State.item)
+    if not obj then
+        notify(("%s isn't anywhere right now."):format(State.item))
+        return
+    end
+
+    notify("Fetching " .. State.item .. "...")
+    enqueue(function() haulHome(obj) end)
 end
 
 -- // grab all loose ------------------------------------------
@@ -406,8 +509,8 @@ local reopen = mk("TextButton", {
 mk("UICorner", { CornerRadius = UDim.new(0, 5) }, reopen)
 
 local panel = mk("Frame", {
-    Size = UDim2.fromOffset(300, 500),
-    Position = UDim2.new(0, 12, 0.5, -250),
+    Size = UDim2.fromOffset(300, 520),
+    Position = UDim2.new(0, 12, 0.5, -260),
     BackgroundColor3 = Color3.fromRGB(16, 17, 19),
     BorderSizePixel = 0,
     Active = true,
@@ -502,16 +605,18 @@ refreshList = function()
     itemBtns = {}
 
     local stocked = {}
-    for _, obj in ipairs(ShopItems:GetChildren()) do
-        local box = obj:FindFirstChild("BoxItemName")
-        if box and box.Value then stocked[box.Value] = true end
+    for _, obj in ipairs(ShopItems:GetDescendants()) do
+        local bn = boxNameOf(obj)
+        if bn then stocked[bn] = true end
+        if obj:IsA("Model") then stocked[obj.Name] = true end
     end
 
     local filter = search.Text:lower()
     local names = {}
 
     for _, info in ipairs(ItemInfo:GetChildren()) do
-        local name = itemNameOf(info)
+        local n = info:FindFirstChild("ItemName")
+        local name = n and n.Value or info.Name
         local price = info:FindFirstChild("Price")
         if name and price then
             if filter == "" or name:lower():find(filter, 1, true) then
@@ -620,9 +725,21 @@ local buyBtn = mk("TextButton", {
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 7) }, buyBtn)
 
+local fetchBtn = mk("TextButton", {
+    Size = UDim2.new(1, -20, 0, 30),
+    Position = UDim2.fromOffset(10, 390),
+    BackgroundColor3 = Color3.fromRGB(72, 58, 32),
+    BorderSizePixel = 0,
+    Text = "GRAB SELECTED → PLOT  (no pay)",
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(255, 238, 205),
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 7) }, fetchBtn)
+
 local grabBtn = mk("TextButton", {
     Size = UDim2.new(1, -20, 0, 30),
-    Position = UDim2.fromOffset(10, 394),
+    Position = UDim2.fromOffset(10, 424),
     BackgroundColor3 = Color3.fromRGB(36, 62, 96),
     BorderSizePixel = 0,
     Text = "GRAB ALL LOOSE → PLOT",
@@ -632,11 +749,11 @@ local grabBtn = mk("TextButton", {
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 7) }, grabBtn)
 
-toggle("AUTO HAUL", "autoHaul", UDim2.fromOffset(10, 432), false)
+toggle("AUTO HAUL", "autoHaul", UDim2.fromOffset(10, 458), false)
 
 local status = mk("TextLabel", {
     Size = UDim2.new(1, -20, 0, 20),
-    Position = UDim2.fromOffset(10, 466),
+    Position = UDim2.fromOffset(10, 490),
     BackgroundTransparency = 1,
     Text = "Idle · " .. VERSION,
     Font = Enum.Font.Gotham,
@@ -682,6 +799,7 @@ buyBtn.MouseButton1Click:Connect(function()
     end)
 end)
 
+fetchBtn.MouseButton1Click:Connect(grabSelected)
 grabBtn.MouseButton1Click:Connect(grabLoose)
 
 amountBox.FocusLost:Connect(function()
