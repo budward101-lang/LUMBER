@@ -1,10 +1,9 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v3.1
+  LT2 · AUTO BUY & HAUL  v3.2
   ------------------------------------------------------------
-  • TP the item onto the counter, TP you in front of the NPC,
-    hold E, answer the prompt with "yes", then TP it home.
-  • Grab is handled for a couple of seconds before it moves.
-  • Item travels to the counter in many small registered steps.
+  • TP you beside the item, grab it, hold it, walk it to the
+    counter, set it down, hold E, answer "yes", then TP it home.
+  • Falls back to short hops if the humanoid gets snagged.
   • You stand tight against the counter, square with the NPC.
   • Index scans every descendant, names from values AND attributes.
   • "Out" only after exact, containment and word passes all miss.
@@ -12,7 +11,7 @@
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v3.1"
+local VERSION = "v3.2"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -321,7 +320,7 @@ local function score(obj, target)
     local n = norm(obj.Name)
     if n == t then return 2 end
     if #n >= 4 and #t >= 4
-        and (n:find(t, 1, true) or t:find(b, 1, true)) then
+        and (n:find(t, 1, true) or t:find(n, 1, true)) then
         return 1
     end
 
@@ -699,17 +698,63 @@ local function standByItem(part, counter)
     task.wait(0.15)
 end
 
+local function holdPose()
+    local r = rootOf()
+    if not r then return nil end
+    return r.CFrame * CFrame.new(0, -1.2, -3.8)
+end
+
+local function walkTo(goal, timeout)
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or not rootOf() then return false end
+
+    local deadline = os.clock() + timeout
+    hum:MoveTo(goal)
+
+    while os.clock() < deadline do
+        local r = rootOf()
+        if not r then return false end
+        local flat = r.Position - goal
+        flat = Vector3.new(flat.X, 0, flat.Z)
+        if flat.Magnitude < 2.2 then break end
+        task.wait(0.1)
+    end
+
+    local r = rootOf()
+    if r then hum:MoveTo(r.Position) end
+    task.wait(0.15)
+
+    local r2 = rootOf()
+    if not r2 then return false end
+    local flat = r2.Position - goal
+    flat = Vector3.new(flat.X, 0, flat.Z)
+    return flat.Magnitude < 4
+end
+
+local function hopTo(goal, steps)
+    local r = rootOf()
+    if not r then return end
+    local from = r.Position
+    steps = steps or 12
+
+    for i = 1, steps do
+        tp(CFrame.new(from:Lerp(goal, i / steps)))
+        task.wait(0.06)
+    end
+end
+
 local function fiddleWith(host, from, target)
     -- grab, then handle the thing for a while, drifting slightly forward
     fireDrag(host)
     task.wait(0.15)
 
-    for i = 1, 12 do
+    for i = 1, 10 do
         if not host.Parent then return end
 
-        local drift = from:Lerp(target, 0.02 + (i / 12) * 0.13)
+        local drift = from:Lerp(target, 0.01 + (i / 10) * 0.06)
         local ang = i * 1.7
-        local r = 0.3 + math.random() * 0.55
+        local r = 0.3 + math.random() * 0.5
         local wob = Vector3.new(
             math.cos(ang) * r,
             math.random() * 0.35,
@@ -722,44 +767,13 @@ local function fiddleWith(host, from, target)
         task.wait(0.08 + math.random() * 0.1)
     end
 
-    -- let go, re-grip, like a player getting a better hold
     fireDrag(host)
     task.wait(0.2)
     fireDrag(host)
     task.wait(0.15)
 end
 
-local function dragOver(host, from, target)
-    local dist = (target.Position - from.Position).Magnitude
-    local steps = math.clamp(math.floor(dist / 1.1) + 8, 12, 44)
-
-    for i = 1, steps do
-        if not host.Parent then return end
-
-        local t = i / steps
-        local eased = t * t * (3 - 2 * t)
-        local pos = from:Lerp(target, eased)
-
-        local amp = (1 - eased) * 0.55 + 0.04
-        local wob = Vector3.new(
-            (math.random() - 0.5) * amp,
-            math.random() * amp * 0.45,
-            (math.random() - 0.5) * amp
-        )
-        local yaw = CFrame.Angles(0, math.rad((math.random() - 0.5) * 6), 0)
-
-        setPose(host, pos * yaw + wob)
-        if math.random() < 0.6 then fireDrag(host) end
-        task.wait(0.05 + math.random() * 0.07)
-
-        -- occasional pause mid-haul so the motion isn't uniform
-        if i % 7 == 0 and i < steps then
-            task.wait(0.15 + math.random() * 0.2)
-        end
-    end
-end
-
-local function putOnCounter(host, counter)
+local function putOnCounter(host, counter, cashier)
     host = resolve(host)
     if not host then return false end
 
@@ -770,19 +784,35 @@ local function putOnCounter(host, counter)
     local start = getPose(host)
     if not start then return false end
 
+    local target = CFrame.new(counter.Position + Vector3.new(0, 3, 0)) * (start - start.Position)
+    local spot = counterSpot(counter, cashier)
+
     standByItem(part, counter)
 
-    local target = CFrame.new(counter.Position + Vector3.new(0, 3, 0)) * (start - start.Position)
-
-    -- mess with it for a couple of seconds first
+    -- get a grip on it and shuffle about for a moment
     fiddleWith(host, start, target)
-    task.wait(0.12)
 
-    -- haul the rest of the way in small steps
-    dragOver(host, getPose(host) or start, target)
-    task.wait(0.08)
+    -- carry it, keeping it in our hands while we walk
+    local carrying = true
+    task.spawn(function()
+        while carrying and host.Parent do
+            local hold = holdPose()
+            if hold then setPose(host, hold) end
+            if math.random() < 0.18 then fireDrag(host) end
+            task.wait(0.04)
+        end
+    end)
 
-    -- land it, then shuffle in place so the drop registers as settled
+    local dist = (spot.Position - start.Position).Magnitude
+    local walked = walkTo(spot.Position, math.clamp(dist / 9, 3, 14))
+    if not walked then
+        hopTo(spot.Position, 12)
+    end
+
+    carrying = false
+    task.wait(0.15)
+
+    -- lift it over the edge and set it down
     fireDrag(host)
     task.wait(0.1)
     setPose(host, target)
@@ -981,8 +1011,8 @@ local function buyOne(name)
         return false
     end
 
-    say("Putting " .. name .. " on the counter...")
-    if not putOnCounter(storeItem, counter) then
+    say("Carrying " .. name .. " to the counter...")
+    if not putOnCounter(storeItem, counter, cashier) then
         say("Couldn't place " .. name .. " on the counter.")
         notify("Couldn't place the item on the counter.")
         return false
@@ -1042,7 +1072,7 @@ local function grabSelected()
         local part = partOf(obj)
         local counter = part and nearestCounter(part.Position)
         if part and counter then
-            putOnCounter(obj, counter)
+            putOnCounter(obj, counter, nil)
         end
         snapHome(obj)
     end)
