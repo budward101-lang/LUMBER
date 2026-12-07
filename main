@@ -1,10 +1,12 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v1.7
+  LT2 · AUTO BUY & HAUL  v1.8
   ------------------------------------------------------------
   • List shows only items currently on a shelf, and only ones
     you can afford (AFFORDABLE toggle shows the rest).
   • Picks items off the shelf, walks them onto the counter in
     stepped drag increments, settles them, then pays.
+  • Stands on the customer side of the register facing the
+    cashier, and holds that spot while paying.
   • Purchase failure still hauls the item home. "GRAB SELECTED"
     skips paying entirely.
   • BUY doubles as STOP while running.
@@ -13,11 +15,12 @@
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v1.7"
+local VERSION = "v1.8"
 
 -- // config -------------------------------------------------
 local SPEED    = 2.5                 -- higher = faster (1 = old speed)
 local PATH_STEPS = 16                -- drag increments shelf -> counter
+local REGISTER_GAP = 3.2             -- studs to stand off the register
 local DING_ID  = "rbxassetid://12221967"
 local EXTRA_NAMES = {
     -- paste the gift's exact name here if it ever fails to appear
@@ -395,16 +398,82 @@ local function idFor(cashier)
     return cashierIDs[cashier.Name]
 end
 
--- // standing in purchase range ------------------------------
-local function standBy(cashier, counter)
-    local anchor = cashier and (cashier.PrimaryPart or cashier:FindFirstChild("Head"))
-    if not anchor then return end
-    local mid = (anchor.Position + counter.Position) * 0.5
-    local fromCounter = (mid - counter.Position)
-    local flat = Vector3.new(fromCounter.X, 0, fromCounter.Z)
-    if flat.Magnitude < 0.1 then flat = Vector3.new(0, 0, 1) end
-    local spot = counter.Position + flat.Unit * math.min(flat.Magnitude, 3)
-    tp(CFrame.new(spot + Vector3.new(0, 3, 0), anchor.Position))
+-- // register + standing spot --------------------------------
+local registerCache = {}
+
+local function isRegisterPart(obj)
+    if not obj:IsA("BasePart") then return false end
+    if obj.Name:lower():find("register", 1, true) then return true end
+    local parent = obj.Parent
+    if parent and parent:IsA("Model") and parent.Name:lower():find("register", 1, true) then
+        return true
+    end
+    return false
+end
+
+local function registerFor(counter)
+    local cached = registerCache[counter]
+    if cached and cached.Parent then return cached end
+
+    local best, bestDist
+    local function consider(obj)
+        if not isRegisterPart(obj) then return end
+        local dist = (obj.Position - counter.Position).Magnitude
+        if dist > 25 then return end
+        if not bestDist or dist < bestDist then
+            best, bestDist = obj, dist
+        end
+    end
+
+    local store = counter.Parent
+    if store then
+        for _, d in ipairs(store:GetDescendants()) do consider(d) end
+    end
+    if not best then
+        for _, d in ipairs(workspace:GetDescendants()) do consider(d) end
+    end
+
+    if best then registerCache[counter] = best end
+    return best
+end
+
+local function cashierAnchor(cashier)
+    if not cashier then return nil end
+    return cashier.PrimaryPart or cashier:FindFirstChild("Head")
+end
+
+-- places the player on the customer side of the register, facing the cashier
+local function standAtRegister(cashier, counter)
+    local anchor = cashierAnchor(cashier)
+    if not anchor then return false end
+
+    local base = registerFor(counter) or counter
+
+    local dir = base.Position - anchor.Position
+    dir = Vector3.new(dir.X, 0, dir.Z)
+    if dir.Magnitude < 0.5 then
+        local look = base.CFrame.LookVector
+        dir = Vector3.new(look.X, 0, look.Z)
+    end
+    if dir.Magnitude < 0.1 then dir = Vector3.new(0, 0, 1) end
+    dir = dir.Unit
+
+    local spot = base.Position + dir * REGISTER_GAP
+    spot = Vector3.new(spot.X, base.Position.Y + 2.8, spot.Z)
+
+    tp(CFrame.new(spot, anchor.Position))
+    return true
+end
+
+local function registerDistance(counter)
+    local char = player.Character
+    if not char or not char.PrimaryPart then return math.huge end
+    local base = registerFor(counter) or counter
+    return (char.PrimaryPart.Position - base.Position).Magnitude
+end
+
+local function standingOk(counter)
+    return registerDistance(counter) <= 7
 end
 
 -- // core ----------------------------------------------------
@@ -503,7 +572,6 @@ local function buyOne(name, amount)
     say("Placing " .. name .. " on the counter...")
     local placed = settleOnCounter(storeItem, counter)
     if not placed then
-        -- one more pass: re-walk the last stretch and settle again
         dragTo(storeItem, counterTop, 8)
         placed = settleOnCounter(storeItem, counter)
     end
@@ -515,8 +583,20 @@ local function buyOne(name, amount)
         return true
     end
 
-    standBy(cashier, counter)
-    w(0.2)
+    say("Stepping to the register...")
+    if not standAtRegister(cashier, counter) then
+        say("No register found.")
+        notify("No register found at that counter.")
+        return false
+    end
+    w(0.25)
+
+    -- hold the spot before anything is fired
+    for _ = 1, 3 do
+        if standingOk(counter) then break end
+        standAtRegister(cashier, counter)
+        w(0.12)
+    end
 
     local chat = { Character = cashier, Name = cashier, ID = idFor(cashier) }
     local bought
@@ -534,14 +614,21 @@ local function buyOne(name, amount)
     say("Paying " .. name .. "...")
     for i = 1, 100 do
         if bought or not State.running then break end
-        if i % 5 == 1 then
-            standBy(cashier, counter)
+
+        -- stay planted on the register side, and keep the item seated
+        if i % 3 == 1 then
+            if not standingOk(counter) then
+                standAtRegister(cashier, counter)
+                w(0.08)
+            end
             local still = partOf(storeItem)
             if still and (still.Position - counter.Position).Magnitude > 7 then
                 dragTo(storeItem, counterTop, 6)
                 settleOnCounter(storeItem, counter)
+                standAtRegister(cashier, counter)
             end
         end
+
         pcall(function() PlayerChatted:InvokeServer(chat, "ConfirmPurchase") end)
         w(0.1)
     end
