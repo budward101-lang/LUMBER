@@ -1,17 +1,17 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v2.7
+  LT2 · AUTO BUY & HAUL  v2.8
   ------------------------------------------------------------
-  • Every resolved item is guaranteed to be a Model or BasePart.
-  • Pose get/set is guarded and falls back instead of erroring.
-  • Drag fires through a shim that tolerates remote variants.
+  • Stand distance scales with item size; you stand between the
+    item and the counter, never inside it.
+  • Grab retries, then forces the item over and buys anyway.
+  • Stale busy flags self-clear. Pose ops never throw out.
   • Index scans every descendant, names from values AND attributes.
-  • Matching: exact, containment both ways, then word buckets.
-  • "Out" only when all three miss and the index isn't empty.
+  • "Out" only after exact, containment and word passes all miss.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v2.7"
+local VERSION = "v2.8"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -88,7 +88,6 @@ local function partOf(obj)
     return found
 end
 
--- walk up until something draggable is found
 local function resolve(host)
     local hops = 0
     while host and hops < 5 do
@@ -640,7 +639,7 @@ local function itemOnCounter(host, counter)
     if not p then return false end
     local flat = p.Position - counter.Position
     flat = Vector3.new(flat.X, 0, flat.Z)
-    return flat.Magnitude < 6 and math.abs(p.Position.Y - counter.Position.Y) < 6
+    return flat.Magnitude < 8 and math.abs(p.Position.Y - counter.Position.Y) < 8
 end
 
 local function placeOnCounter(host, counter)
@@ -652,54 +651,91 @@ local function placeOnCounter(host, counter)
     setPose(host, CFrame.new(counter.Position + Vector3.new(0, 3, 0)) * rot)
 end
 
+-- // standing beside an item ---------------------------------
+-- stands on the far side from the counter, outside the item's
+-- own footprint, so big gifts don't swallow the character
+local function standBeside(part, counter)
+    local away = part.Position - counter.Position
+    away = Vector3.new(away.X, 0, away.Z)
+    if away.Magnitude < 0.2 then
+        local hrp = rootOf()
+        away = hrp and (hrp.Position - part.Position) or Vector3.new(0, 0, 1)
+        away = Vector3.new(away.X, 0, away.Z)
+    end
+    if away.Magnitude < 0.2 then away = Vector3.new(0, 0, 1) end
+    away = away.Unit
+
+    local size = part.Size
+    local reach = math.clamp(
+        math.max(size.X, size.Y, size.Z) * 0.6 + 3.5,
+        3.5, 12
+    )
+
+    local spot = part.Position + away * reach
+    local goal = CFrame.lookAt(
+        Vector3.new(spot.X, part.Position.Y + 2, spot.Z),
+        part.Position
+    )
+
+    for _ = 1, 2 do
+        tp(goal)
+        task.wait(0.12)
+        local r = rootOf()
+        if r and (r.Position - spot).Magnitude < reach + 4 then
+            return true
+        end
+    end
+    return false
+end
+
 -- // dragging: one reach, one straight glide ------------------
 local function dragToCounter(host, counter)
     host = resolve(host)
     if not host then return false end
-    if busy[host] then return false end
-
-    local part = partOf(host)
-    if not part then return false end
-
-    busy[host] = true
-    if host:IsA("Model") then pcall(function() host.PrimaryPart = part end) end
-
-    local start = getPose(host)
-    if not start then
-        busy[host] = nil
-        return false
-    end
-
-    local goal = counter.Position + Vector3.new(0, 3, 0)
-    local rot = start - start.Position
-
-    tp(CFrame.new(part.Position + Vector3.new(0, 4, 4)))
-    task.wait(0.12)
-    for _ = 1, 2 do
-        fireDrag(host)
-        task.wait(0.1)
-    end
-
-    local dist = (goal - start.Position).Magnitude
-    local steps = math.clamp(math.floor(dist / 3), 8, 28)
-    for i = 1, steps do
-        if not host.Parent then
-            busy[host] = nil
-            return false
-        end
-        local a = i / steps
-        local eased = a * a * (3 - 2 * a)
-        setPose(host, CFrame.new(Vector3.lerp(start.Position, goal, eased)) * rot)
-        fireDrag(host)
-        task.wait(0.035)
-    end
-
-    setPose(host, CFrame.new(goal) * rot)
-    fireDrag(host)
-    task.wait(0.08)
 
     busy[host] = nil
-    return true
+    busy[host] = true
+
+    local ok = false
+    pcall(function()
+        local part = partOf(host)
+        if not part then return end
+        if host:IsA("Model") then pcall(function() host.PrimaryPart = part end) end
+
+        local start = getPose(host)
+        if not start then return end
+
+        local goal = counter.Position + Vector3.new(0, 3, 0)
+        local rot = start - start.Position
+
+        standBeside(part, counter)
+        task.wait(0.1)
+
+        for _ = 1, 3 do
+            fireDrag(host)
+            task.wait(0.12)
+        end
+
+        local dist = (goal - start.Position).Magnitude
+        local steps = math.clamp(math.floor(dist / 3), 8, 28)
+        for i = 1, steps do
+            if not host.Parent then break end
+            local a = i / steps
+            local eased = a * a * (3 - 2 * a)
+            setPose(host, CFrame.new(Vector3.lerp(start.Position, goal, eased)) * rot)
+            fireDrag(host)
+            task.wait(0.04)
+        end
+
+        setPose(host, CFrame.new(goal) * rot)
+        fireDrag(host)
+        task.wait(0.1)
+
+        ok = true
+    end)
+
+    busy[host] = nil
+    return ok
 end
 
 -- // core ----------------------------------------------------
@@ -892,24 +928,32 @@ local function buyOne(name)
 
     say("Hauling " .. name .. " to the counter...")
     local dragged = false
-    pcall(function() dragged = dragToCounter(storeItem, counter) end)
-    if not dragged then
-        say("Couldn't grab " .. name .. ".")
-        notify("Couldn't pick the item up.")
-        return false
+    for attempt = 1, 2 do
+        if dragToCounter(storeItem, counter) then
+            dragged = true
+            break
+        end
+        task.wait(0.25)
     end
 
-    local settle = 0
-    while not itemOnCounter(storeItem, counter) and settle < 12 do
-        if not storeItem.Parent then break end
+    if not dragged then
+        say("Grab didn't take — forcing it over.")
+        notify("Grab didn't take, forcing it over anyway.")
         placeOnCounter(storeItem, counter)
-        settle = settle + 1
-        task.wait(0.08)
+        task.wait(0.2)
+    else
+        local settle = 0
+        while not itemOnCounter(storeItem, counter) and settle < 10 do
+            if not storeItem.Parent then break end
+            placeOnCounter(storeItem, counter)
+            settle = settle + 1
+            task.wait(0.08)
+        end
     end
+
     if not itemOnCounter(storeItem, counter) then
-        say("Item wouldn't sit on the counter.")
-        notify("Item wouldn't settle on the counter.")
-        return false
+        placeOnCounter(storeItem, counter)
+        task.wait(0.2)
     end
 
     say("Walking to the counter...")
