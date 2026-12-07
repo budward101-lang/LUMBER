@@ -1,3 +1,377 @@
+--[[============================================================
+  LT2 · AUTO BUY & HAUL  v2.1
+  ------------------------------------------------------------
+  • List shows only items currently on a shelf, and only ones
+    you can afford (AFFORDABLE toggle shows the rest).
+  • Grabs the item, drags it on a bent path to the counter,
+    stands you at the counter, chats the cashier, pays, then
+    snaps the purchase straight onto your plot.
+  • Purchase failure still snaps the item home. "GRAB SELECTED"
+    skips paying entirely.
+  • BUY doubles as STOP while running.
+  You must own a plot. X stops everything, "-" minimizes.
+============================================================]]
+
+local VERSION = "v2.1"
+
+if getgenv and getgenv().LT2Haul then
+    pcall(function() getgenv().LT2Haul.destroy() end)
+end
+
+local Players = game:GetService("Players")
+local RS      = game:GetService("ReplicatedStorage")
+local player  = Players.LocalPlayer
+
+local Interaction   = RS:WaitForChild("Interaction")
+local Drag          = Interaction:WaitForChild("ClientIsDragging")
+local Interact      = Interaction:WaitForChild("ClientInteracted")
+local NPCDialog     = RS:WaitForChild("NPCDialog")
+local PlayerChatted = NPCDialog:WaitForChild("PlayerChatted")
+local SetChatting   = NPCDialog:FindFirstChild("SetChattingValue")
+local PromptChat    = NPCDialog:WaitForChild("PromptChat")
+local ItemInfo      = RS:WaitForChild("ClientItemInfo")
+local Notices       = RS:WaitForChild("Notices")
+local SendNotice    = Notices:WaitForChild("SendUserNotice")
+
+local Stores       = workspace:WaitForChild("Stores")
+local ShopItems    = Stores:WaitForChild("ShopItems")
+local PlayerModels = workspace:WaitForChild("PlayerModels")
+local LogModels    = workspace:WaitForChild("LogModels")
+local Properties   = workspace:WaitForChild("Properties")
+
+local State = {
+    item = nil, unbox = true, affordable = true,
+    loopBuy = false, autoHaul = false, running = false, slot = 0,
+}
+local busy  = {}
+local queue = {}
+local working = false
+
+-- // cashier registry ---------------------------------------
+local cashierIDs  = {}
+local promptCache = {}
+local lastPrompt
+
+pcall(function()
+    PromptChat.OnClientEvent:Connect(function(dialog, cashier)
+        if typeof(cashier) ~= "Instance" then return end
+        lastPrompt = { dialog = dialog, cashier = cashier, at = os.clock() }
+        local id = cashier:FindFirstChild("ID")
+        if id then cashierIDs[cashier.Name] = id end
+        promptCache[cashier.Name] = cashier
+    end)
+end)
+
+-- // helpers -------------------------------------------------
+local function notify(text)
+    pcall(function() SendNotice:Fire(text) end)
+end
+
+local function clearPrompts()
+    if SetChatting then pcall(function() SetChatting:InvokeServer(0) end) end
+
+    for _, key in ipairs({ "ClearPrompt", "ClosePrompt", "HidePrompt", "DismissPrompt" }) do
+        local r = NPCDialog:FindFirstChild(key)
+        if r and r:IsA("RemoteEvent") then pcall(function() r:FireServer() end) end
+    end
+    for _, key in ipairs({ "ClearNotices", "ClearAll", "Clear" }) do
+        local r = Notices:FindFirstChild(key)
+        if r and r:IsA("RemoteEvent") then pcall(function() r:FireServer() end) end
+    end
+
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiObject") and d.Visible then
+            local n = d.Name:lower()
+            if n:find("prompt", 1, true)
+                or n:find("dialog", 1, true)
+                or n:find("bubble", 1, true)
+                or n:find("notice", 1, true) then
+                pcall(function() d.Visible = false end)
+            end
+        end
+    end
+end
+
+local function money()
+    local ls = player:FindFirstChild("leaderstats")
+    local m = ls and ls:FindFirstChild("Money")
+    return (m and m.Value) or 0
+end
+
+local function rootOf()
+    local char = player.Character
+    return char and char:FindFirstChild("HumanoidRootPart") or nil
+end
+
+local function getPlot()
+    for _, prop in ipairs(Properties:GetChildren()) do
+        local owner = prop:FindFirstChild("Owner")
+        if owner and owner.Value == player and prop:FindFirstChild("OriginSquare") then
+            return prop
+        end
+    end
+    return nil
+end
+
+local function plotCF()
+    local prop = getPlot()
+    if not prop then return nil end
+    local origin = prop.OriginSquare.CFrame
+    local n = State.slot
+    State.slot = n + 1
+    local x = ((n % 6) - 3) * 7
+    local z = ((math.floor(n / 6) % 6) - 3) * 7
+    return CFrame.new(origin.Position + Vector3.new(x, 7, z))
+end
+
+local function tp(cf)
+    local char = player.Character
+    if not char or not char.PrimaryPart then return end
+    pcall(function() char:PivotTo(cf) end)
+end
+
+local function partOf(obj)
+    if not obj then return nil end
+    if obj:IsA("BasePart") then return obj end
+    return obj.PrimaryPart
+        or obj:FindFirstChild("WoodSection")
+        or obj:FindFirstChildWhichIsA("BasePart", true)
+end
+
+local function enqueue(fn)
+    table.insert(queue, fn)
+    if working then return end
+    working = true
+    task.spawn(function()
+        while #queue > 0 do
+            local f = table.remove(queue, 1)
+            local ok, err = pcall(f)
+            if not ok then warn("[LT2Haul] " .. tostring(err)) end
+        end
+        working = false
+    end)
+end
+
+-- // name matching ------------------------------------------
+local function norm(s)
+    return (tostring(s):lower():gsub("[%s_%-%./]", ""))
+end
+
+local function valueName(v)
+    local val = v.Value
+    if typeof(val) == "string" then return val end
+    if typeof(val) == "Instance" then
+        local inner = val:FindFirstChild("ItemName")
+        if inner and typeof(inner.Value) == "string" then return inner.Value end
+        return val.Name
+    end
+    return nil
+end
+
+local function boxNameOf(obj)
+    for _, key in ipairs({ "BoxItemName", "ItemName", "PurchasedBoxItemName" }) do
+        local v = obj:FindFirstChild(key)
+        if v then
+            local n = valueName(v)
+            if n and n ~= "" then return n end
+        end
+    end
+    return nil
+end
+
+local function score(obj, target)
+    local t = norm(target)
+    if t == "" then return 0 end
+    local bn = boxNameOf(obj)
+    if bn and norm(bn) == t then return 3 end
+    local n = norm(obj.Name)
+    if n == t then return 2 end
+    if #n >= #t and n:sub(1, #t) == t then return 1 end
+    return 0
+end
+
+local function candidate(obj)
+    if obj:IsA("Model") then return obj end
+    if obj:IsA("BasePart") then
+        local parent = obj.Parent
+        if parent and parent:IsA("Model") and parent ~= ShopItems then
+            return parent
+        end
+    end
+    return nil
+end
+
+local function scan(container, target, best, bestScore)
+    for _, obj in ipairs(container:GetDescendants()) do
+        local cand = candidate(obj)
+        if cand and partOf(cand) then
+            local s = score(obj, target)
+            if s > 0 and s > bestScore then
+                best, bestScore = cand, s
+            end
+        end
+    end
+    return best, bestScore
+end
+
+local function findStoreItem(name)
+    local best, bestScore = nil, 0
+    best, bestScore = scan(ShopItems, name, best, bestScore)
+    if bestScore == 3 then return best end
+
+    for _, store in ipairs(Stores:GetChildren()) do
+        if store ~= ShopItems then
+            best, bestScore = scan(store, name, best, bestScore)
+        end
+    end
+    if best then return best end
+
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        local cand = candidate(obj)
+        if cand and partOf(cand) then
+            local s = score(obj, name)
+            if s >= 2 then return cand end
+        end
+    end
+    return nil
+end
+
+local function findLoose(name)
+    local best, bestScore = nil, 0
+    for _, container in ipairs({ PlayerModels, LogModels }) do
+        for _, obj in ipairs(container:GetChildren()) do
+            local host = obj
+            if obj:IsA("BasePart") then
+                local p = obj.Parent
+                host = (p and p:IsA("Model")) and p or nil
+            end
+            if host and partOf(host) then
+                local owner = host:FindFirstChild("Owner")
+                if owner and (owner.Value == nil or owner.Value == player) then
+                    local s = score(host, name)
+                    if s > bestScore then
+                        best, bestScore = host, s
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function priceOf(name)
+    local info = ItemInfo:FindFirstChild(name)
+    local price = info and info:FindFirstChild("Price")
+    return price and price.Value
+end
+
+-- // counter + cashier resolution ----------------------------
+local counters = {}
+
+local function refreshCounters()
+    local found = {}
+    for _, store in ipairs(Stores:GetChildren()) do
+        for _, d in ipairs(store:GetDescendants()) do
+            if d.Name == "Counter" and d:IsA("BasePart") then
+                table.insert(found, d)
+            end
+        end
+    end
+    if #found > 0 then counters = found end
+end
+
+local function nearestCounter(pos)
+    if #counters == 0 then refreshCounters() end
+    local best, bestDist
+    for _, counter in ipairs(counters) do
+        local dist = (counter.Position - pos).Magnitude
+        if not bestDist or dist < bestDist then
+            best, bestDist = counter, dist
+        end
+    end
+    return best
+end
+
+local function cashierFor(counter)
+    local owner = counter.Parent
+    if owner and owner:IsA("Model") then
+        local cached = promptCache[owner.Name]
+        if cached and cached.Parent then return cached end
+        if owner:FindFirstChild("Head") then return owner end
+    end
+
+    local best, bestDist
+    for _, store in ipairs(Stores:GetChildren()) do
+        for _, d in ipairs(store:GetDescendants()) do
+            if d:IsA("Model") and d:FindFirstChild("Head") and d.PrimaryPart then
+                local dist = (d.PrimaryPart.Position - counter.Position).Magnitude
+                if not bestDist or dist < bestDist then
+                    best, bestDist = d, dist
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function idFor(cashier)
+    if not cashier then return nil end
+    local direct = cashier:FindFirstChild("ID")
+    if direct then return direct end
+    return cashierIDs[cashier.Name]
+end
+
+-- // positioning ---------------------------------------------
+local function standAtCounter(counter, cashier)
+    local hrp = rootOf()
+    if not hrp then return false end
+
+    local face = cashier and partOf(cashier)
+    local base = face and face.Position or counter.Position
+
+    local away = counter.Position - base
+    away = Vector3.new(away.X, 0, away.Z)
+    if away.Magnitude < 0.1 then
+        away = hrp.Position - counter.Position
+        away = Vector3.new(away.X, 0, away.Z)
+    end
+    if away.Magnitude < 0.1 then away = Vector3.new(0, 0, 1) end
+    away = away.Unit
+
+    local y = hrp.Position.Y
+    local spot = counter.Position + away * 5.5
+    local goal = CFrame.lookAt(
+        Vector3.new(spot.X, y, spot.Z),
+        Vector3.new(base.X, counter.Position.Y + 2, base.Z)
+    )
+
+    for _ = 1, 4 do
+        if not rootOf() then return false end
+        pcall(function()
+            player.Character:PivotTo(goal)
+            local r = rootOf()
+            if r then r.CFrame = goal end
+        end)
+        task.wait(0.18)
+        local r = rootOf()
+        if r and (r.Position - goal.Position).Magnitude < 4 then
+            return true, goal
+        end
+    end
+    return false, goal
+end
+
+local function itemOnCounter(model, counter)
+    local p = partOf(model)
+    if not p then return false end
+    local flat = p.Position - counter.Position
+    flat = Vector3.new(flat.X, 0, flat.Z)
+    return flat.Magnitude < 6 and math.abs(p.Position.Y - counter.Position.Y) < 6
+end
+
+-- // dragging ------------------------------------------------
 local function dragLeg(model, part, from, to, steps, wobble)
     local travel = to.Position - from.Position
     travel = Vector3.new(travel.X, 0, travel.Z)
@@ -37,7 +411,6 @@ local function dragToCounter(model, counter)
     local start = model:GetPivot()
     local top = CFrame.new(counter.Position + Vector3.new(0, 3, 0))
 
-    -- grab: several beats of contact before anything moves
     for _ = 1, 6 do
         if not model.Parent then break end
         tp(CFrame.new(part.Position + Vector3.new(0, 5, 5)))
@@ -45,7 +418,6 @@ local function dragToCounter(model, counter)
         task.wait(0.07)
     end
 
-    -- bend the route sideways so it isn't a straight line
     local flat = top.Position - start.Position
     flat = Vector3.new(flat.X, 0, flat.Z)
     local perp = flat.Magnitude > 0.1
@@ -61,7 +433,6 @@ local function dragToCounter(model, counter)
         ok = dragLeg(model, part, mid, top, 18 + math.random(0, 8), 0.5)
     end
 
-    -- hold it on the counter briefly instead of dropping it instantly
     for _ = 1, 6 do
         if not model.Parent then ok = false break end
         pcall(function() model:PivotTo(top) end)
@@ -72,3 +443,779 @@ local function dragToCounter(model, counter)
     busy[model] = nil
     return ok ~= false
 end
+
+-- // core ----------------------------------------------------
+local status
+local function say(text)
+    if status then status.Text = text end
+end
+
+local function snapHome(model)
+    local target = plotCF()
+    if not target then return end
+    for _ = 1, 3 do
+        if not model.Parent then break end
+        pcall(function() model:PivotTo(target) end)
+        task.wait(0.1)
+    end
+    local plot = getPlot()
+    if plot then
+        tp(CFrame.new(plot.OriginSquare.Position + Vector3.new(0, 6, 0)))
+    end
+end
+
+local function verbsFrom(payload)
+    local out = {}
+    local function walk(v, depth)
+        if depth > 5 then return end
+        if typeof(v) == "string" then
+            local low = v:lower()
+            if low:find("confirm", 1, true) or low:find("buy", 1, true)
+                or low:find("purchase", 1, true) or low:find("yes", 1, true) then
+                table.insert(out, v)
+            end
+        elseif typeof(v) == "table" then
+            for k, sub in pairs(v) do
+                if typeof(k) == "string" then walk(k, depth + 1) end
+                walk(sub, depth + 1)
+            end
+        end
+    end
+    walk(payload, 0)
+    return out
+end
+
+local function chatBuy(cashier, counter, spotCF)
+    local id = idFor(cashier)
+    local asString = { Character = cashier, Name = cashier.Name, ID = id }
+    local asObject = { Character = cashier, Name = cashier, ID = id }
+    local result
+
+    local conn = PlayerModels.ChildAdded:Connect(function(obj)
+        task.spawn(function()
+            local host = obj
+            if obj:IsA("BasePart") then
+                local p = obj.Parent
+                host = (p and p:IsA("Model")) and p or nil
+            end
+            if not host then return end
+            local owner = host:WaitForChild("Owner", 5)
+            local box = host:WaitForChild("PurchasedBoxItemName", 5)
+            if owner and owner.Value == player and box then
+                result = host
+            end
+        end)
+    end)
+
+    if SetChatting then
+        pcall(function() SetChatting:InvokeServer(1) end)
+        pcall(function() SetChatting:InvokeServer(true) end)
+    end
+
+    local dialog
+    local deadline = os.clock() + 2.5
+    while os.clock() < deadline and not result do
+        local p = lastPrompt
+        if p and p.cashier == cashier and (os.clock() - p.at) < 3 then
+            dialog = p.dialog
+            break
+        end
+        task.wait(0.1)
+    end
+
+    local seen, ordered = {}, {}
+    local function add(v)
+        if type(v) == "string" and v ~= "" and not seen[v] then
+            seen[v] = true
+            table.insert(ordered, v)
+        end
+    end
+    for _, v in ipairs(verbsFrom(dialog)) do add(v) end
+    for _, v in ipairs({ "ConfirmPurchase", "Confirm", "Buy", "Purchase", "Yes" }) do add(v) end
+
+    local i = 0
+    for attempt = 1, 90 do
+        if result then break end
+
+        local r = rootOf()
+        if r and spotCF and (r.Position - spotCF.Position).Magnitude > 6 then
+            standAtCounter(counter, cashier)
+            if SetChatting then pcall(function() SetChatting:InvokeServer(1) end) end
+        end
+
+        i = i % #ordered + 1
+        local verb = ordered[i]
+        local payload = (attempt % 2 == 1) and asString or asObject
+
+        pcall(function() PlayerChatted:InvokeServer(payload, verb) end)
+
+        if attempt == 12 and dialog then
+            pcall(function() PlayerChatted:InvokeServer(payload, dialog) end)
+        end
+
+        task.wait(0.25)
+    end
+
+    conn:Disconnect()
+    if SetChatting then
+        pcall(function() SetChatting:InvokeServer(0) end)
+        pcall(function() SetChatting:InvokeServer(false) end)
+    end
+    return result
+end
+
+local function buyOne(name)
+    if not getPlot() then
+        say("No plot owned.")
+        notify("You need a plot first.")
+        return false
+    end
+
+    local price = priceOf(name)
+    if price and money() < price then
+        say(("Can't afford %s ($%d)."):format(name, price))
+        notify(("%s costs $%d — you have $%d."):format(name, price, money()))
+        return false
+    end
+
+    clearPrompts()
+    task.wait(0.1)
+
+    say("Locating " .. name .. "...")
+    local storeItem = findStoreItem(name)
+
+    if not storeItem then
+        local loose = findLoose(name)
+        if loose then
+            say("Fetching loose " .. name .. "...")
+            snapHome(loose)
+            return true
+        end
+
+        say(("%s sold out — waiting..."):format(name))
+        for _ = 1, 300 do
+            if not State.running then break end
+            task.wait(0.1)
+            storeItem = findStoreItem(name)
+            if storeItem then break end
+        end
+    end
+
+    if not storeItem then
+        say(("%s never appeared."):format(name))
+        notify(("%s never showed up."):format(name))
+        return false
+    end
+
+    local part = partOf(storeItem)
+    if not part then
+        say("No grabbable part on " .. name .. ".")
+        return false
+    end
+
+    local counter = nearestCounter(part.Position)
+    if not counter then
+        say("No counter found.")
+        notify("No counter found.")
+        return false
+    end
+
+    local cashier = cashierFor(counter)
+    if not cashier then
+        say("No cashier at counter.")
+        notify("No cashier found near that counter.")
+        return false
+    end
+
+    say("Dragging " .. name .. " to the counter...")
+    if not dragToCounter(storeItem, counter) then
+        say("Couldn't grab " .. name .. ".")
+        notify("Couldn't pick the item up.")
+        return false
+    end
+
+    local settle = 0
+    while not itemOnCounter(storeItem, counter) and settle < 20 do
+        if not storeItem.Parent then break end
+        pcall(function()
+            storeItem:PivotTo(CFrame.new(counter.Position + Vector3.new(0, 3, 0)))
+        end)
+        settle = settle + 1
+        task.wait(0.1)
+    end
+    if not itemOnCounter(storeItem, counter) then
+        say("Item wouldn't sit on the counter.")
+        notify("Item wouldn't settle on the counter.")
+        return false
+    end
+
+    say("Stepping up to the counter...")
+    local placed, spotCF = standAtCounter(counter, cashier)
+    if not placed then
+        say("Couldn't get into position.")
+        notify("Couldn't reach the counter.")
+        return false
+    end
+
+    say("Talking to the shopkeeper...")
+    local bought = chatBuy(cashier, counter, spotCF)
+
+    if not bought then
+        say("Payment bounced — snapping home anyway.")
+        notify("Purchase didn't register — snapping it home anyway.")
+        snapHome(storeItem)
+        return true
+    end
+
+    task.wait(0.4)
+    say("Snapping " .. name .. " home...")
+    snapHome(bought)
+
+    if State.unbox then
+        for _ = 1, 5 do
+            if not bought.Parent then break end
+            pcall(function() Interact:FireServer(bought, "Open box") end)
+            task.wait(0.35)
+        end
+    end
+
+    clearPrompts()
+    return true
+end
+
+-- // grab selected (no paying) -------------------------------
+local function grabSelected()
+    if not State.item then
+        say("Pick an item first.")
+        notify("Pick an item first.")
+        return
+    end
+    if not getPlot() then
+        say("No plot owned.")
+        notify("You need a plot first.")
+        return
+    end
+
+    clearPrompts()
+
+    local obj = findStoreItem(State.item) or findLoose(State.item)
+    if not obj then
+        say(State.item .. " isn't anywhere.")
+        notify(("%s isn't anywhere right now."):format(State.item))
+        return
+    end
+
+    say("Fetching " .. State.item .. "...")
+    notify("Fetching " .. State.item .. "...")
+    enqueue(function()
+        local part = partOf(obj)
+        local counter = part and nearestCounter(part.Position)
+        if part and counter then
+            dragToCounter(obj, counter)
+        end
+        snapHome(obj)
+    end)
+end
+
+-- // grab all loose ------------------------------------------
+local function grabLoose()
+    if not getPlot() then
+        say("No plot owned.")
+        notify("You need a plot first.")
+        return
+    end
+
+    local root = rootOf()
+    local targets = {}
+
+    for _, log in ipairs(LogModels:GetChildren()) do
+        if log.Name:sub(1, 6) == "Loose_" then
+            local part = partOf(log)
+            local owner = log:FindFirstChild("Owner")
+            if part and owner then
+                local mine = owner.Value == player
+                local stray = owner.Value == nil and root
+                    and (part.Position - root.Position).Magnitude < 150
+                if mine or stray then
+                    table.insert(targets, log)
+                end
+            end
+        end
+    end
+
+    if #targets == 0 then
+        say("Nothing loose to grab.")
+        notify("Nothing loose to grab.")
+        return
+    end
+
+    say(("Hauling %d loose item(s)..."):format(#targets))
+    notify(("Hauling %d loose item(s) to your plot."):format(#targets))
+
+    for _, model in ipairs(targets) do
+        local target = plotCF()
+        enqueue(function() snapHome(model) end)
+    end
+end
+
+-- // auto haul ----------------------------------------------
+local function autoHaulHook(model)
+    if not State.autoHaul or busy[model] or not partOf(model) then return end
+    if not plotCF() then return end
+    enqueue(function() snapHome(model) end)
+end
+
+local function watch(container)
+    container.ChildAdded:Connect(function(obj)
+        task.spawn(function()
+            local host = obj
+            if obj:IsA("BasePart") then
+                local p = obj.Parent
+                host = (p and p:IsA("Model")) and p or nil
+            end
+            if not host then return end
+
+            local owner = host:FindFirstChild("Owner") or host:WaitForChild("Owner", 6)
+            if owner and owner.Value == player then
+                task.wait(0.5)
+                autoHaulHook(host)
+            end
+        end)
+    end)
+end
+watch(PlayerModels)
+watch(LogModels)
+
+-- // GUI -----------------------------------------------------
+local host = game:GetService("CoreGui")
+pcall(function() if gethui then host = gethui() end end)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "LT2Haul"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = host
+
+local function mk(class, props, parent)
+    local obj = Instance.new(class)
+    for k, v in pairs(props) do obj[k] = v end
+    obj.Parent = parent
+    return obj
+end
+
+local reopen = mk("TextButton", {
+    Size = UDim2.fromOffset(96, 22),
+    Position = UDim2.fromOffset(12, 12),
+    BackgroundColor3 = Color3.fromRGB(24, 26, 29),
+    BorderSizePixel = 0,
+    Text = "LT2 HAUL " .. VERSION,
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(190, 255, 200),
+    Visible = false,
+}, gui)
+mk("UICorner", { CornerRadius = UDim.new(0, 5) }, reopen)
+
+local panel = mk("Frame", {
+    Size = UDim2.fromOffset(300, 548),
+    Position = UDim2.new(0, 12, 0.5, -274),
+    BackgroundColor3 = Color3.fromRGB(16, 17, 19),
+    BorderSizePixel = 0,
+    Active = true,
+}, gui)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, panel)
+mk("UIStroke", { Color = Color3.fromRGB(52, 54, 58), Thickness = 1 }, panel)
+
+local header = mk("Frame", {
+    Size = UDim2.new(1, 0, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(24, 26, 29),
+    BorderSizePixel = 0,
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 8) }, header)
+
+mk("TextLabel", {
+    Size = UDim2.new(1, -124, 1, 0),
+    Position = UDim2.fromOffset(10, 0),
+    BackgroundTransparency = 1,
+    Text = "LT2 · BUY & HAUL " .. VERSION,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = Color3.fromRGB(235, 236, 238),
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, header)
+
+local moneyLbl = mk("TextLabel", {
+    Size = UDim2.fromOffset(48, 34),
+    Position = UDim2.new(1, -112, 0, 0),
+    BackgroundTransparency = 1,
+    Text = "$0",
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(120, 220, 140),
+    TextXAlignment = Enum.TextXAlignment.Right,
+}, header)
+
+local miniBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(26, 26),
+    Position = UDim2.new(1, -62, 0, 4),
+    BackgroundColor3 = Color3.fromRGB(44, 46, 50),
+    BorderSizePixel = 0,
+    Text = "-",
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    TextColor3 = Color3.fromRGB(210, 212, 215),
+}, header)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, miniBtn)
+
+local closeBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(28, 26),
+    Position = UDim2.new(1, -34, 0, 4),
+    BackgroundColor3 = Color3.fromRGB(60, 30, 30),
+    BorderSizePixel = 0,
+    Text = "X",
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = Color3.fromRGB(255, 200, 200),
+}, header)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, closeBtn)
+
+local search = mk("TextBox", {
+    Size = UDim2.new(1, -20, 0, 26),
+    Position = UDim2.fromOffset(10, 42),
+    BackgroundColor3 = Color3.fromRGB(26, 28, 31),
+    BorderSizePixel = 0,
+    PlaceholderText = "Search items...",
+    Text = "",
+    Font = Enum.Font.Gotham,
+    TextSize = 12,
+    TextColor3 = Color3.fromRGB(230, 230, 230),
+    ClearTextOnFocus = false,
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, search)
+
+local list = mk("ScrollingFrame", {
+    Size = UDim2.new(1, -20, 0, 210),
+    Position = UDim2.fromOffset(10, 74),
+    BackgroundColor3 = Color3.fromRGB(21, 22, 25),
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    CanvasSize = UDim2.new(),
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
+
+local diag = mk("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 14),
+    Position = UDim2.fromOffset(10, 286),
+    BackgroundTransparency = 1,
+    Text = "",
+    Font = Enum.Font.Gotham,
+    TextSize = 9,
+    TextColor3 = Color3.fromRGB(110, 112, 116),
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, panel)
+
+local itemBtns = {}
+local refreshList
+
+refreshList = function()
+    for _, btn in ipairs(itemBtns) do btn:Destroy() end
+    itemBtns = {}
+
+    local present, rawCount = {}, 0
+    for _, obj in ipairs(Stores:GetDescendants()) do
+        local bn = boxNameOf(obj)
+        if bn then
+            rawCount = rawCount + 1
+            present[norm(bn)] = true
+        end
+        if obj:IsA("Model") then present[norm(obj.Name)] = true end
+    end
+
+    local filter = search.Text:lower()
+    local names = {}
+
+    for _, info in ipairs(ItemInfo:GetChildren()) do
+        local n = info:FindFirstChild("ItemName")
+        local name = n and n.Value or info.Name
+        local price = info:FindFirstChild("Price")
+        if name and price and present[norm(name)] then
+            local affordable = price.Value <= money()
+            if (not State.affordable or affordable)
+                and (filter == "" or name:lower():find(filter, 1, true)) then
+                table.insert(names, name)
+            end
+        end
+    end
+    table.sort(names)
+
+    for i, name in ipairs(names) do
+        local price = priceOf(name)
+        local short = (price or 0) > money()
+        local btn = mk("TextButton", {
+            Size = UDim2.new(1, -8, 0, 24),
+            Position = UDim2.fromOffset(4, (i - 1) * 26 + 4),
+            BackgroundColor3 = (State.item == name)
+                and Color3.fromRGB(38, 66, 46)
+                or Color3.fromRGB(30, 32, 35),
+            BorderSizePixel = 0,
+            Text = ("  %s   ·   $%s%s"):format(
+                name, price and tostring(price) or "?",
+                short and ("   -$" .. tostring((price or 0) - money())) or ""),
+            Font = Enum.Font.Gotham,
+            TextSize = 11,
+            TextColor3 = short
+                and Color3.fromRGB(200, 150, 150)
+                or Color3.fromRGB(215, 216, 219),
+            TextXAlignment = Enum.TextXAlignment.Left,
+        }, list)
+        mk("UICorner", { CornerRadius = UDim.new(0, 5) }, btn)
+        table.insert(itemBtns, btn)
+        btn.MouseButton1Click:Connect(function()
+            State.item = name
+            refreshList()
+        end)
+    end
+
+    list.CanvasSize = UDim2.fromOffset(0, #names * 26 + 8)
+    diag.Text = ("%d on shelves · %d shown"):format(rawCount, #names)
+end
+
+local selLbl = mk("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 18),
+    Position = UDim2.fromOffset(10, 300),
+    BackgroundTransparency = 1,
+    Text = "Selected: none",
+    Font = Enum.Font.GothamMedium,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(180, 200, 255),
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, panel)
+
+local amountBox = mk("TextBox", {
+    Size = UDim2.fromOffset(46, 26),
+    Position = UDim2.fromOffset(10, 322),
+    BackgroundColor3 = Color3.fromRGB(26, 28, 31),
+    BorderSizePixel = 0,
+    Text = "1",
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = Color3.fromRGB(235, 235, 235),
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, amountBox)
+
+local function toggle(label, key, pos, default, width)
+    State[key] = default and true or false
+
+    local btn = mk("TextButton", {
+        Size = UDim2.fromOffset(width or 94, 26),
+        Position = pos,
+        BorderSizePixel = 0,
+        Text = label,
+        Font = Enum.Font.GothamMedium,
+        TextSize = 11,
+    }, panel)
+    mk("UICorner", { CornerRadius = UDim.new(0, 6) }, btn)
+
+    local function paint()
+        btn.BackgroundColor3 = State[key]
+            and Color3.fromRGB(38, 92, 54)
+            or Color3.fromRGB(32, 34, 37)
+        btn.TextColor3 = State[key]
+            and Color3.fromRGB(190, 255, 200)
+            or Color3.fromRGB(200, 201, 204)
+    end
+
+    paint()
+    btn.MouseButton1Click:Connect(function()
+        State[key] = not State[key]
+        paint()
+        if key == "affordable" then refreshList() end
+    end)
+
+    return btn
+end
+
+toggle("LOOP BUY", "loopBuy", UDim2.fromOffset(64, 322), false)
+toggle("UNBOX", "unbox", UDim2.fromOffset(164, 322), true)
+
+local refreshBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(94, 26),
+    Position = UDim2.fromOffset(10, 354),
+    BackgroundColor3 = Color3.fromRGB(32, 34, 37),
+    BorderSizePixel = 0,
+    Text = "REFRESH",
+    Font = Enum.Font.GothamMedium,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(200, 201, 204),
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, refreshBtn)
+refreshBtn.MouseButton1Click:Connect(refreshList)
+
+toggle("AFFORDABLE", "affordable", UDim2.fromOffset(164, 354), true)
+
+local buyBtn = mk("TextButton", {
+    Size = UDim2.new(1, -20, 0, 34),
+    Position = UDim2.fromOffset(10, 388),
+    BackgroundColor3 = Color3.fromRGB(45, 120, 66),
+    BorderSizePixel = 0,
+    Text = "BUY & HAUL TO PLOT",
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = Color3.fromRGB(240, 255, 242),
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 7) }, buyBtn)
+
+local fetchBtn = mk("TextButton", {
+    Size = UDim2.new(1, -20, 0, 30),
+    Position = UDim2.fromOffset(10, 426),
+    BackgroundColor3 = Color3.fromRGB(72, 58, 32),
+    BorderSizePixel = 0,
+    Text = "GRAB SELECTED → PLOT  (no pay)",
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(255, 238, 205),
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 7) }, fetchBtn)
+
+local grabBtn = mk("TextButton", {
+    Size = UDim2.new(1, -20, 0, 30),
+    Position = UDim2.fromOffset(10, 460),
+    BackgroundColor3 = Color3.fromRGB(36, 62, 96),
+    BorderSizePixel = 0,
+    Text = "GRAB ALL LOOSE → PLOT",
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(220, 235, 255),
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 7) }, grabBtn)
+
+toggle("AUTO HAUL", "autoHaul", UDim2.fromOffset(10, 494), false)
+
+status = mk("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 20),
+    Position = UDim2.fromOffset(10, 522),
+    BackgroundTransparency = 1,
+    Text = "Idle · " .. VERSION,
+    Font = Enum.Font.Gotham,
+    TextSize = 10,
+    TextColor3 = Color3.fromRGB(150, 200, 255),
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, panel)
+
+-- // wiring -------------------------------------------------
+local function stopRun()
+    State.running = false
+    buyBtn.Text = "BUY & HAUL TO PLOT"
+    buyBtn.BackgroundColor3 = Color3.fromRGB(45, 120, 66)
+    say("Stopped.")
+end
+
+buyBtn.MouseButton1Click:Connect(function()
+    if State.running then
+        stopRun()
+        return
+    end
+    if not State.item then
+        say("Pick an item first.")
+        notify("Pick an item first.")
+        return
+    end
+
+    local amount = math.clamp(tonumber(amountBox.Text) or 1, 1, 50)
+    State.running = true
+    buyBtn.Text = "STOP"
+    buyBtn.BackgroundColor3 = Color3.fromRGB(150, 55, 55)
+    say("Starting...")
+
+    task.spawn(function()
+        local ok, err = pcall(function()
+            repeat
+                for _ = 1, amount do
+                    if not State.running then break end
+                    buyOne(State.item)
+                    task.wait(0.4)
+                end
+
+                if State.loopBuy and State.running then
+                    task.wait(1)
+                    local price = priceOf(State.item)
+                    if price and money() < price then
+                        say("Out of money — stopping.")
+                        notify("Out of money — stopping.")
+                        State.running = false
+                    end
+                else
+                    State.running = false
+                end
+            until not State.running
+        end)
+
+        State.running = false
+        buyBtn.Text = "BUY & HAUL TO PLOT"
+        buyBtn.BackgroundColor3 = Color3.fromRGB(45, 120, 66)
+
+        if ok then
+            say("Done · " .. VERSION)
+        else
+            say("Error: " .. tostring(err))
+            warn("[LT2Haul] " .. tostring(err))
+        end
+
+        refreshList()
+    end)
+end)
+
+fetchBtn.MouseButton1Click:Connect(grabSelected)
+grabBtn.MouseButton1Click:Connect(grabLoose)
+
+amountBox.FocusLost:Connect(function()
+    amountBox.Text = tostring(math.clamp(tonumber(amountBox.Text) or 1, 1, 50))
+end)
+
+miniBtn.MouseButton1Click:Connect(function()
+    panel.Visible = false
+    reopen.Visible = true
+end)
+
+reopen.MouseButton1Click:Connect(function()
+    panel.Visible = true
+    reopen.Visible = false
+end)
+
+search:GetPropertyChangedSignal("Text"):Connect(refreshList)
+refreshList()
+
+local function destroy()
+    State.running = false
+    State.autoHaul = false
+    pcall(function() gui:Destroy() end)
+    getgenv().LT2Haul = nil
+end
+
+closeBtn.MouseButton1Click:Connect(destroy)
+getgenv().LT2Haul = { destroy = destroy }
+
+task.spawn(function()
+    while gui.Parent do
+        moneyLbl.Text = "$" .. tostring(money())
+        selLbl.Text = "Selected: " .. (State.item or "none")
+        task.wait(0.5)
+    end
+end)
+
+task.spawn(function()
+    while gui.Parent do
+        task.wait(5)
+        if not State.running then refreshList() end
+    end
+end)
+
+task.spawn(function()
+    while gui.Parent do
+        task.wait(1.5)
+        if State.running then clearPrompts() end
+    end
+end)
