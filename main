@@ -1,19 +1,18 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v2.5
+  LT2 · AUTO BUY & HAUL  v2.6
   ------------------------------------------------------------
-  • Stock lives in a cached index, rebuilt on a slow timer and
-    on shop changes. List refresh is lookups, not tree walks.
-  • List shows every buyable item. "Out" only after a real miss.
+  • Index scans every descendant of every shop, parts included,
+    and reads names from values AND attributes.
+  • Matching: exact, containment both ways, then word buckets.
+  • "Out" only when all three miss and the index isn't empty.
   • Character walks to the front face of the counter, squares up
     to the cashier, chats, pays, then snaps the item home.
   • Item travel is one straight eased glide. No wobble.
-  • Purchase failure still snaps the item home. "GRAB SELECTED"
-    skips paying entirely.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v2.5"
+local VERSION = "v2.6"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -51,8 +50,8 @@ local queue = {}
 local working = false
 
 -- // caches --------------------------------------------------
-local partCache  = setmetatable({}, { __mode = "k" })
-local nameCache  = setmetatable({}, { __mode = "k" })
+local partCache = setmetatable({}, { __mode = "k" })
+local nameCache = setmetatable({}, { __mode = "k" })
 
 local function partOf(obj)
     if not obj then return nil end
@@ -68,25 +67,70 @@ local function partOf(obj)
     return found
 end
 
+-- parts are valid targets on their own
+local function candidate(obj)
+    if obj:IsA("Model") then return obj end
+    if obj:IsA("BasePart") then
+        local p = obj.Parent
+        if p and p:IsA("Model") then return p end
+        return obj
+    end
+    return nil
+end
+
+local function getPose(host)
+    if host:IsA("Model") then return host:GetPivot() end
+    return host.CFrame
+end
+
+local function setPose(host, cf)
+    if host:IsA("Model") then
+        pcall(function() host:PivotTo(cf) end)
+    else
+        pcall(function() host.CFrame = cf end)
+    end
+end
+
+local NAME_KEYS = {
+    "BoxItemName", "ItemName", "PurchasedBoxItemName",
+    "DisplayName", "Item",
+}
+
+local function readValue(v)
+    local val = v.Value
+    if typeof(val) == "string" then
+        return val ~= "" and val or nil
+    end
+    if typeof(val) == "Instance" then
+        local inner = val:FindFirstChild("ItemName")
+        if inner and typeof(inner.Value) == "string" and inner.Value ~= "" then
+            return inner.Value
+        end
+        return val.Name
+    end
+    return nil
+end
+
 local function boxNameOf(obj)
     local cached = nameCache[obj]
     if cached ~= nil then return cached or nil end
 
     local out
-    for _, key in ipairs({ "BoxItemName", "ItemName", "PurchasedBoxItemName" }) do
+    for _, key in ipairs(NAME_KEYS) do
         local v = obj:FindFirstChild(key)
         if v then
-            local val = v.Value
-            if typeof(val) == "string" then
-                if val ~= "" then out = val break end
-            elseif typeof(val) == "Instance" then
-                local inner = val:FindFirstChild("ItemName")
-                if inner and typeof(inner.Value) == "string" then
-                    if inner.Value ~= "" then out = inner.Value break end
-                elseif val.Name ~= "" then
-                    out = val.Name
-                    break
-                end
+            out = readValue(v)
+            if out then break end
+        end
+        local attr = obj:GetAttribute(key)
+        if type(attr) == "string" and attr ~= "" then
+            out = attr
+            break
+        elseif typeof(attr) == "Instance" then
+            local inner = attr:FindFirstChild("ItemName")
+            if inner and typeof(inner.Value) == "string" and inner.Value ~= "" then
+                out = inner.Value
+                break
             end
         end
     end
@@ -237,17 +281,6 @@ local function score(obj, target)
     return 0
 end
 
-local function candidate(obj)
-    if obj:IsA("Model") then return obj end
-    if obj:IsA("BasePart") then
-        local parent = obj.Parent
-        if parent and parent:IsA("Model") and parent ~= ShopItems then
-            return parent
-        end
-    end
-    return nil
-end
-
 local function shopFolders()
     local out = {}
     for _, obj in ipairs(workspace:GetChildren()) do
@@ -262,47 +295,67 @@ local function shopFolders()
 end
 
 -- // stock index ---------------------------------------------
--- exact  : normalized box/model name -> model
--- partial: flat list of { tok, model } for fuzzy fallback
-local stockIndex = { exact = {}, partial = {} }
+local stockIndex = { exact = {}, partial = {}, words = {} }
 local indexAt = 0
 local indexBuilds = 0
-local INDEX_TTL = 8
+local INDEX_TTL = 10
 
-local function indexAdd(tok, model)
-    if not tok or tok == "" then return end
+local function indexAdd(tok, host)
+    if type(tok) ~= "string" or tok == "" then return end
     local n = norm(tok)
-    if #n < 4 then return end
-    if not stockIndex.exact[n] then
-        stockIndex.exact[n] = model
+    if #n < 3 or #n > 48 then return end
+
+    if not stockIndex.exact[n] then stockIndex.exact[n] = host end
+
+    if #stockIndex.partial < 6000 then
+        table.insert(stockIndex.partial, { tok = n, host = host })
     end
-    table.insert(stockIndex.partial, { tok = n, model = model })
+
+    for w in tok:lower():gmatch("[%a%d]+") do
+        if #w >= 4 then
+            local bucket = stockIndex.words[w]
+            if not bucket then
+                bucket = {}
+                stockIndex.words[w] = bucket
+            end
+            if #bucket < 8 then table.insert(bucket, host) end
+        end
+    end
 end
 
-local function indexWalk(container, depth)
-    for _, obj in ipairs(container:GetChildren()) do
-        local cand = candidate(obj)
-        if cand then
-            local part = partOf(cand)
-            if part then
-                indexAdd(boxNameOf(cand), cand)
-                indexAdd(boxNameOf(part), cand)
-                indexAdd(cand.Name, cand)
-            end
+local function indexContainer(container)
+    for _, obj in ipairs(container:GetDescendants()) do
+        local host = obj
+        if obj:IsA("BasePart") then
+            local p = obj.Parent
+            if p and p:IsA("Model") then host = p end
+        elseif not obj:IsA("Model") then
+            host = obj.Parent
         end
-        if depth < 3 then indexWalk(obj, depth + 1) end
+        if not host then continue end
+
+        local bn = boxNameOf(obj)
+        if bn then indexAdd(bn, host) end
+
+        if obj:IsA("Model") or obj:IsA("BasePart") then
+            indexAdd(obj.Name, host)
+        end
     end
 end
 
 local function rebuildIndex()
-    stockIndex = { exact = {}, partial = {} }
-    indexWalk(ShopItems, 0)
+    stockIndex = { exact = {}, partial = {}, words = {} }
+    indexContainer(ShopItems)
     for _, store in ipairs(Stores:GetChildren()) do
-        if store ~= ShopItems then indexWalk(store, 0) end
+        if store ~= ShopItems then indexContainer(store) end
     end
-    for _, folder in ipairs(shopFolders()) do indexWalk(folder, 0) end
+    for _, folder in ipairs(shopFolders()) do indexContainer(folder) end
     indexAt = os.clock()
     indexBuilds = indexBuilds + 1
+end
+
+local function usable(host)
+    return host and host.Parent ~= nil
 end
 
 local function lookup(name)
@@ -310,13 +363,29 @@ local function lookup(name)
     if t == "" then return nil end
 
     local exact = stockIndex.exact[t]
-    if exact and exact.Parent then return exact end
+    if usable(exact) then return exact end
 
+    local count = #stockIndex.partial
+    if count == 0 then return nil end
+
+    -- containment, both directions
     if #t >= 4 then
-        for _, entry in ipairs(stockIndex.partial) do
-            local tok = entry.tok
-            if tok:find(t, 1, true) or t:find(tok, 1, true) then
-                if entry.model.Parent then return entry.model end
+        for i = 1, count do
+            local e = stockIndex.partial[i]
+            if e.tok:find(t, 1, true) or t:find(e.tok, 1, true) then
+                if usable(e.host) then return e.host end
+            end
+        end
+    end
+
+    -- distinctive word buckets
+    for w in name:lower():gmatch("[%a%d]+") do
+        if #w >= 4 then
+            local bucket = stockIndex.words[w]
+            if bucket then
+                for _, host in ipairs(bucket) do
+                    if usable(host) then return host end
+                end
             end
         end
     end
@@ -324,18 +393,22 @@ local function lookup(name)
     return nil
 end
 
--- full search, only used on a purchase
 local function findStoreItem(name)
     local hit = lookup(name)
     if hit then return hit end
 
+    local best, bestScore = nil, 0
     for _, obj in ipairs(workspace:GetDescendants()) do
         local cand = candidate(obj)
         if cand and partOf(cand) then
-            if score(obj, name) >= 2 then return cand end
+            local s = score(obj, name)
+            if s > bestScore then
+                best, bestScore = cand, s
+                if s >= 4 then break end
+            end
         end
     end
-    return nil
+    return best
 end
 
 local function findLoose(name)
@@ -345,7 +418,7 @@ local function findLoose(name)
             local host = obj
             if obj:IsA("BasePart") then
                 local p = obj.Parent
-                host = (p and p:IsA("Model")) and p or nil
+                host = (p and p:IsA("Model")) and p or obj
             end
             if host and partOf(host) then
                 local owner = host:FindFirstChild("Owner")
@@ -378,7 +451,14 @@ local function stockOf(name)
     local c = stockState[t]
     if c and os.clock() - c.at < STOCK_TTL then return c.found end
 
-    local found = lookup(name) ~= nil
+    -- an empty index means we simply can't see anything; trust it
+    local found
+    if #stockIndex.partial == 0 then
+        found = true
+    else
+        found = lookup(name) ~= nil
+    end
+
     stockState[t] = { found = found, at = os.clock() }
     return found
 end
@@ -540,65 +620,61 @@ local function standAtCounter(counter, cashier)
     return false, goal
 end
 
-local function itemOnCounter(model, counter)
-    local p = partOf(model)
+local function itemOnCounter(host, counter)
+    local p = partOf(host)
     if not p then return false end
     local flat = p.Position - counter.Position
     flat = Vector3.new(flat.X, 0, flat.Z)
     return flat.Magnitude < 6 and math.abs(p.Position.Y - counter.Position.Y) < 6
 end
 
-local function placeOnCounter(model, counter)
-    local part = partOf(model)
+local function placeOnCounter(host, counter)
+    local part = partOf(host)
     if not part then return end
-    local pivot = model:GetPivot()
-    local rot = pivot - pivot.Position
-    pcall(function()
-        model:PivotTo(CFrame.new(counter.Position + Vector3.new(0, 3, 0)) * rot)
-    end)
+    local pose = getPose(host)
+    local rot = pose - pose.Position
+    setPose(host, CFrame.new(counter.Position + Vector3.new(0, 3, 0)) * rot)
 end
 
 -- // dragging: one reach, one straight glide ------------------
-local function dragToCounter(model, counter)
-    if busy[model] then return false end
-    local part = partOf(model)
+local function dragToCounter(host, counter)
+    if busy[host] then return false end
+    local part = partOf(host)
     if not part then return false end
 
-    busy[model] = true
-    if model:IsA("Model") then model.PrimaryPart = part end
+    busy[host] = true
+    if host:IsA("Model") then host.PrimaryPart = part end
 
-    local start = model:GetPivot()
+    local start = getPose(host)
     local goal = counter.Position + Vector3.new(0, 3, 0)
     local rot = start - start.Position
 
     tp(CFrame.new(part.Position + Vector3.new(0, 4, 4)))
     task.wait(0.12)
     for _ = 1, 2 do
-        Drag:FireServer(model)
+        Drag:FireServer(host)
         task.wait(0.1)
     end
 
     local dist = (goal - start.Position).Magnitude
     local steps = math.clamp(math.floor(dist / 3), 8, 28)
     for i = 1, steps do
-        if not model.Parent then
-            busy[model] = nil
+        if not host.Parent then
+            busy[host] = nil
             return false
         end
         local a = i / steps
         local eased = a * a * (3 - 2 * a)
-        pcall(function()
-            model:PivotTo(CFrame.new(Vector3.lerp(start.Position, goal, eased)) * rot)
-        end)
-        Drag:FireServer(model)
+        setPose(host, CFrame.new(Vector3.lerp(start.Position, goal, eased)) * rot)
+        Drag:FireServer(host)
         task.wait(0.035)
     end
 
-    pcall(function() model:PivotTo(CFrame.new(goal) * rot) end)
-    Drag:FireServer(model)
+    setPose(host, CFrame.new(goal) * rot)
+    Drag:FireServer(host)
     task.wait(0.08)
 
-    busy[model] = nil
+    busy[host] = nil
     return true
 end
 
@@ -608,12 +684,12 @@ local function say(text)
     if status then status.Text = text end
 end
 
-local function snapHome(model)
+local function snapHome(host)
     local target = plotCF()
     if not target then return end
     for _ = 1, 3 do
-        if not model.Parent then break end
-        pcall(function() model:PivotTo(target) end)
+        if not host.Parent then break end
+        setPose(host, target)
         task.wait(0.1)
     end
     local plot = getPlot()
@@ -654,7 +730,7 @@ local function chatBuy(cashier, counter, spotCF)
             local host = obj
             if obj:IsA("BasePart") then
                 local p = obj.Parent
-                host = (p and p:IsA("Model")) and p or nil
+                host = (p and p:IsA("Model")) and p or obj
             end
             if not host then return end
             local owner = host:WaitForChild("Owner", 5)
@@ -752,9 +828,9 @@ local function buyOne(name)
         end
 
         say(("%s out of stock — waiting..."):format(name))
-        for _ = 1, 300 do
+        for _ = 1, 240 do
             if not State.running then break end
-            task.wait(0.15)
+            task.wait(0.2)
             stockState[norm(name)] = nil
             storeItem = findStoreItem(name)
             if storeItem then break end
@@ -928,7 +1004,7 @@ local function watch(container)
             local host = obj
             if obj:IsA("BasePart") then
                 local p = obj.Parent
-                host = (p and p:IsA("Model")) and p or nil
+                host = (p and p:IsA("Model")) and p or obj
             end
             if not host then return end
 
@@ -1185,13 +1261,13 @@ refreshList = function()
         end
     end
 
-    -- skip all DOM work when nothing visible changed
     local sig = table.concat({
         tostring(#names), tostring(purse), tostring(State.item),
         tostring(State.affordable), tostring(indexBuilds), filter,
     }, "|")
     if sig == lastSig then
-        diag.Text = ("%d buyable · %d shown · %d out"):format(total, #names, outCount)
+        diag.Text = ("%d buyable · %d shown · %d out · idx %d")
+            :format(total, #names, outCount, #stockIndex.partial)
         return
     end
     lastSig = sig
@@ -1239,7 +1315,8 @@ refreshList = function()
         emptyLbl.Visible = false
     end
 
-    diag.Text = ("%d buyable · %d shown · %d out"):format(total, #names, outCount)
+    diag.Text = ("%d buyable · %d shown · %d out · idx %d")
+        :format(total, #names, outCount, #stockIndex.partial)
 
     if rowCount > 420 then
         for name, btn in pairs(rows) do
@@ -1466,12 +1543,11 @@ end
 closeBtn.MouseButton1Click:Connect(destroy)
 getgenv().LT2Haul = { destroy = destroy }
 
--- stock changes: debounced index rebuild
 local rebuildQueued = false
 local function queueRebuild()
     if rebuildQueued then return end
     rebuildQueued = true
-    task.delay(1.5, function()
+    task.delay(2, function()
         rebuildQueued = false
         if not gui.Parent then return end
         rebuildIndex()
