@@ -1,8 +1,8 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v2.3
+  LT2 · AUTO BUY & HAUL  v2.4
   ------------------------------------------------------------
-  • List shows every buyable item in the game. Out-of-stock
-    ones are dimmed and marked "out"; the buyer waits on them.
+  • List shows every buyable item in the game. "Out" is only
+    shown after a live failed search, never from a guess.
   • Character walks to the front face of the counter, squares up
     to the cashier, chats, pays, then snaps the item home.
   • Item travel is one straight eased glide. No wobble.
@@ -12,7 +12,7 @@
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v2.3"
+local VERSION = "v2.4"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -183,14 +183,30 @@ local function boxNameOf(obj)
     return nil
 end
 
+-- 4 = box name exact, 3 = box name fuzzy, 2 = model name exact,
+-- 1 = model name fuzzy. Fuzzy is containment either direction, so
+-- "GiftOfInfiniteIdeas" still hits "Green Gift of Infinite Ideas".
 local function score(obj, target)
     local t = norm(target)
     if t == "" then return 0 end
+
     local bn = boxNameOf(obj)
-    if bn and norm(bn) == t then return 3 end
+    if bn then
+        local b = norm(bn)
+        if b == t then return 4 end
+        if #b >= 4 and #t >= 4
+            and (b:find(t, 1, true) or t:find(b, 1, true)) then
+            return 3
+        end
+    end
+
     local n = norm(obj.Name)
     if n == t then return 2 end
-    if #n >= #t and n:sub(1, #t) == t then return 1 end
+    if #n >= 4 and #t >= 4
+        and (n:find(t, 1, true) or t:find(n, 1, true)) then
+        return 1
+    end
+
     return 0
 end
 
@@ -210,7 +226,7 @@ local function scan(container, target, best, bestScore)
         local cand = candidate(obj)
         if cand and partOf(cand) then
             local s = score(obj, target)
-            if s > 0 and s > bestScore then
+            if s > bestScore then
                 best, bestScore = cand, s
             end
         end
@@ -218,17 +234,38 @@ local function scan(container, target, best, bestScore)
     return best, bestScore
 end
 
+local function shopFolders()
+    local out = {}
+    for _, obj in ipairs(workspace:GetChildren()) do
+        if obj ~= Stores then
+            local n = obj.Name:lower()
+            if n:find("shop", 1, true) or n:find("store", 1, true) then
+                table.insert(out, obj)
+            end
+        end
+    end
+    return out
+end
+
 local function findStoreItem(name)
     local best, bestScore = nil, 0
+
     best, bestScore = scan(ShopItems, name, best, bestScore)
-    if bestScore == 3 then return best end
+    if bestScore >= 4 then return best end
 
     for _, store in ipairs(Stores:GetChildren()) do
         if store ~= ShopItems then
             best, bestScore = scan(store, name, best, bestScore)
         end
     end
-    if best then return best end
+    if bestScore >= 4 then return best end
+
+    for _, folder in ipairs(shopFolders()) do
+        best, bestScore = scan(folder, name, best, bestScore)
+    end
+    if bestScore >= 4 then return best end
+
+    if bestScore >= 2 then return best end
 
     for _, obj in ipairs(workspace:GetDescendants()) do
         local cand = candidate(obj)
@@ -237,7 +274,8 @@ local function findStoreItem(name)
             if s >= 2 then return cand end
         end
     end
-    return nil
+
+    return best
 end
 
 local function findLoose(name)
@@ -326,8 +364,6 @@ local function idFor(cashier)
 end
 
 -- // positioning: front face of the counter -------------------
--- dir points from the cashier outward, past the counter, into
--- the customer side.
 local function counterFront(counter, cashier)
     local dir
     local npc = cashier and partOf(cashier)
@@ -349,11 +385,9 @@ local function counterSpot(counter, cashier)
     local dir = counterFront(counter, cashier)
     local size = counter.Size
 
-    -- how far the counter sticks out along the approach axis
     local half = math.abs(dir.X) * size.X * 0.5 + math.abs(dir.Z) * size.Z * 0.5
     local spot = counter.Position + dir * (half + 3.2)
 
-    -- drop it onto the floor
     local params = RaycastParams.new()
     params.FilterType = RAY_EXCLUDE
     params.FilterDescendantsInstances = { player.Character }
@@ -985,33 +1019,92 @@ local selLbl = mk("TextLabel", {
     TextXAlignment = Enum.TextXAlignment.Left,
 }, panel)
 
--- // list ----------------------------------------------------
+-- // stock tracking ------------------------------------------
 local rows = {}
 local rowCount = 0
-local presentSet = {}
-local presentAt = 0
+local tokens = {}
+local tokensAt = 0
+
+local stockState = {}   -- name -> { found = bool, at = clock }
+local STOCK_TTL = 4
+local CHECK_BUDGET = 40
 
 local ROW_H = 26
 local ROW_BG      = Color3.fromRGB(30, 32, 35)
 local ROW_BG_HOV  = Color3.fromRGB(38, 41, 45)
 local ROW_BG_SEL  = Color3.fromRGB(38, 66, 46)
 
-local function rebuildPresence()
-    local set = {}
-    local function mark(container)
-        for _, obj in ipairs(container:GetDescendants()) do
-            local bn = boxNameOf(obj)
-            if bn then set[norm(bn)] = true end
-            local cand = candidate(obj)
-            if cand and partOf(cand) then set[norm(cand.Name)] = true end
+local function harvest(container, set)
+    for _, obj in ipairs(container:GetDescendants()) do
+        local n = norm(obj.Name)
+        if #n >= 4 then set[n] = true end
+
+        local bn = boxNameOf(obj)
+        if bn then
+            local b = norm(bn)
+            if #b >= 4 then set[b] = true end
+        end
+
+        local cand = candidate(obj)
+        if cand and partOf(cand) then
+            local cn = norm(cand.Name)
+            if #cn >= 4 then set[cn] = true end
         end
     end
-    mark(ShopItems)
+end
+
+local function rebuildTokens()
+    local set = {}
+    harvest(ShopItems, set)
     for _, store in ipairs(Stores:GetChildren()) do
-        if store ~= ShopItems then mark(store) end
+        if store ~= ShopItems then harvest(store, set) end
     end
-    presentSet = set
-    presentAt = os.clock()
+    for _, folder in ipairs(shopFolders()) do harvest(folder, set) end
+    tokens = set
+    tokensAt = os.clock()
+end
+
+-- cheap guess from the harvested names
+local function tokenSaysStocked(name)
+    local t = norm(name)
+    if t == "" then return false end
+    if tokens[t] then return true end
+    if #t < 4 then return true end
+    for token in pairs(tokens) do
+        if token:find(t, 1, true) or t:find(token, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+-- never reports "out" without a real search backing it up
+local function stockOf(name, budget)
+    local t = norm(name)
+    if t == "" then return false end
+
+    local cached = stockState[t]
+    if cached and os.clock() - cached.at < STOCK_TTL then
+        return cached.found
+    end
+
+    if cached == nil then
+        if tokenSaysStocked(name) then
+            stockState[t] = { found = true, at = os.clock() }
+            return true
+        end
+        if budget.n <= 0 then return true end
+        budget.n = budget.n - 1
+        local found = findStoreItem(name) ~= nil
+        stockState[t] = { found = found, at = os.clock() }
+        return found
+    end
+
+    if budget.n <= 0 then return cached.found end
+    budget.n = budget.n - 1
+    local found = findStoreItem(name) ~= nil
+    stockState[t] = { found = found, at = os.clock() }
+    return found
 end
 
 local refreshList
@@ -1049,15 +1142,18 @@ end
 
 refreshList = function()
     if not gui.Parent then return end
-    if os.clock() - presentAt > 1.2 then rebuildPresence() end
+    if os.clock() - tokensAt > 1.5 then rebuildTokens() end
 
     local filter = search.Text:lower()
     filter = filter:gsub("^%s+", ""):gsub("%s+$", "")
     local purse = money()
+    local budget = { n = CHECK_BUDGET }
 
-    -- every buyable item in the game, bucketed by availability
+    -- the selected item always gets a check slot first
+    if State.item then stockOf(State.item, budget) end
+
     local groups = { {}, {}, {}, {} }
-    local total, onShelf = 0, 0
+    local total, outCount = 0, 0
 
     for _, info in ipairs(ItemInfo:GetChildren()) do
         local n = info:FindFirstChild("ItemName")
@@ -1065,16 +1161,17 @@ refreshList = function()
         local price = info:FindFirstChild("Price")
         if type(name) == "string" and name ~= "" and price and price.Value then
             total = total + 1
-            local shelf = presentSet[norm(name)] and true or false
-            if shelf then onShelf = onShelf + 1 end
 
             if filter == "" or name:lower():find(filter, 1, true) then
+                local stocked = stockOf(name, budget)
+                if not stocked then outCount = outCount + 1 end
+
                 local short_ = price.Value > purse
-                local bucket = (short_ and 3 or 1) + (shelf and 0 or 1)
+                local bucket = (short_ and 3 or 1) + (stocked and 0 or 1)
                 table.insert(groups[bucket], {
                     name = name,
                     price = price.Value,
-                    shelf = shelf,
+                    stocked = stocked,
                     short = short_,
                 })
             end
@@ -1101,7 +1198,7 @@ refreshList = function()
         if entry.short then
             label = label .. ("   ·   need $%d"):format(entry.price - purse)
         end
-        if not entry.shelf then
+        if not entry.stocked then
             label = label .. "   ·   out"
         end
 
@@ -1110,7 +1207,7 @@ refreshList = function()
         btn.BackgroundColor3 = (State.item == name) and ROW_BG_SEL or ROW_BG
         btn.Text = label
         btn.TextColor3 = entry.short and Color3.fromRGB(205, 150, 150)
-            or not entry.shelf and Color3.fromRGB(140, 142, 146)
+            or not entry.stocked and Color3.fromRGB(140, 142, 146)
             or (State.item == name) and Color3.fromRGB(210, 255, 218)
             or Color3.fromRGB(215, 216, 219)
     end
@@ -1134,7 +1231,7 @@ refreshList = function()
         emptyLbl.Visible = false
     end
 
-    diag.Text = ("%d buyable · %d on shelves · %d shown"):format(total, onShelf, #names)
+    diag.Text = ("%d buyable · %d shown · %d out"):format(total, #names, outCount)
 
     if rowCount > 420 then
         for name, btn in pairs(rows) do
@@ -1207,7 +1304,8 @@ local refreshBtn = mk("TextButton", {
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, refreshBtn)
 refreshBtn.MouseButton1Click:Connect(function()
-    presentAt = 0
+    tokensAt = 0
+    stockState = {}
     refreshList()
 end)
 
@@ -1345,7 +1443,7 @@ end)
 
 search:GetPropertyChangedSignal("Text"):Connect(refreshList)
 
-rebuildPresence()
+rebuildTokens()
 refreshList()
 
 local function destroy()
@@ -1365,8 +1463,9 @@ task.spawn(function()
         moneyLbl.Text = "$" .. tostring(m)
 
         local sel = State.item or "none"
-        if State.item and not presentSet[norm(State.item)] then
-            sel = sel .. "  (out of stock)"
+        if State.item then
+            local c = stockState[norm(State.item)]
+            if c and not c.found then sel = sel .. "  (out of stock)" end
         end
         selLbl.Text = "Selected: " .. sel
 
