@@ -1,10 +1,13 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v1.8
+  LT2 · AUTO BUY & HAUL  v2.0
   ------------------------------------------------------------
   • List shows only items currently on a shelf, and only ones
     you can afford (AFFORDABLE toggle shows the rest).
-  • Picks items off the shelf, walks them onto the counter in
-    stepped drag increments, settles them, then pays.
+  • Counter is resolved from the item's OWN store, so it never
+    walks the item to the shop next door.
+  • HUMANIZE: walks the character with the humanoid instead of
+    teleporting, randomized drag cadence, path wobble, reach
+    checks, and hesitation pauses so placement reads as manual.
   • Stands on the customer side of the register facing the
     cashier, and holds that spot while paying.
   • Purchase failure still hauls the item home. "GRAB SELECTED"
@@ -15,12 +18,15 @@
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v1.8"
+local VERSION = "v2.0"
 
 -- // config -------------------------------------------------
 local SPEED    = 2.5                 -- higher = faster (1 = old speed)
 local PATH_STEPS = 16                -- drag increments shelf -> counter
 local REGISTER_GAP = 3.2             -- studs to stand off the register
+local COUNTER_SLACK = 10             -- extra studs for store bounds test
+local REACH = 6                      -- max player-to-item distance allowed
+local HUMAN_WALK = 24                -- walkspeed cap while humanizing
 local DING_ID  = "rbxassetid://12221967"
 local EXTRA_NAMES = {
     -- paste the gift's exact name here if it ever fails to appear
@@ -52,7 +58,8 @@ local LogModels    = workspace:WaitForChild("LogModels")
 local Properties   = workspace:WaitForChild("Properties")
 
 local State = {
-    item = nil, unbox = true, affordable = true, ding = true, skipOwned = true,
+    item = nil, unbox = true, affordable = true, ding = true,
+    skipOwned = true, humanize = true,
     loopBuy = false, autoHaul = false, running = false, slot = 0,
 }
 local busy  = {}
@@ -61,6 +68,14 @@ local working = false
 
 local function w(seconds)
     task.wait((seconds or 0) / SPEED)
+end
+
+local function human(min, max)
+    task.wait((min + math.random() * (max - min)) / SPEED)
+end
+
+local function pause(min, max)
+    if State.humanize then human(min, max) else w(min) end
 end
 
 -- // cashier registry ---------------------------------------
@@ -129,14 +144,48 @@ local function tp(cf)
     pcall(function() char:PivotTo(cf) end)
 end
 
+local function humanoid()
+    local char = player.Character
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function rootPart()
+    local char = player.Character
+    return char and char.PrimaryPart
+end
+
 local function partOf(model)
     return model.PrimaryPart
         or model:FindFirstChild("WoodSection")
         or model:FindFirstChildWhichIsA("BasePart", true)
 end
 
--- walks a model toward a target CFrame in visible increments, firing the
--- drag remote every step so the server tracks the movement itself
+-- moves the character behind the item, walking if close enough, snapping
+-- only when the humanoid falls too far behind to keep the item in reach
+local function trailItem(part, dir)
+    local root = rootPart()
+    local hum  = humanoid()
+    if not root then return end
+
+    local jitter = Vector3.new(
+        (math.random() - 0.5) * 1.1, 0, (math.random() - 0.5) * 1.1
+    )
+    local spot = part.Position - dir * 3.1 + jitter
+    spot = Vector3.new(spot.X, root.Position.Y, spot.Z)
+
+    if not hum or not State.humanize or (root.Position - spot).Magnitude > 8 then
+        tp(CFrame.new(spot + Vector3.new(0, 3, 0), part.Position))
+        return
+    end
+
+    hum:MoveTo(spot)
+    if (root.Position - part.Position).Magnitude > REACH then
+        tp(CFrame.new(spot + Vector3.new(0, 3, 0), part.Position))
+    end
+end
+
+-- walks a model toward a target CFrame, firing the drag remote on a
+-- randomized human cadence with a wobbling, eased path
 local function dragTo(model, target, steps)
     if busy[model] then return false end
     local part = partOf(model)
@@ -148,8 +197,13 @@ local function dragTo(model, target, steps)
     local startCF = model:GetPivot()
     local goalCF  = target or startCF
     local cur     = startCF
-    local n       = math.max(steps or PATH_STEPS, 3)
+    local n       = math.max(steps or PATH_STEPS, 4)
     local survived = true
+
+    local flat = goalCF.Position - startCF.Position
+    flat = Vector3.new(flat.X, 0, flat.Z)
+    local dir = flat.Magnitude > 0.5 and flat.Unit or Vector3.new(0, 0, 1)
+    local perp = Vector3.new(-dir.Z, 0, dir.X)
 
     for i = 1, n do
         if not model.Parent then
@@ -157,13 +211,29 @@ local function dragTo(model, target, steps)
             break
         end
 
-        local desired = startCF:Lerp(goalCF, i / n)
-        cur = cur + (desired.Position - cur.Position)
+        local t = i / n
+        if State.humanize then
+            t = t * t * (3 - 2 * t)                       -- ease in/out
+        end
 
-        tp(CFrame.new(part.Position + Vector3.new(0, 4, 3)))
+        local wobble = 0
+        local lift = 0
+        if State.humanize then
+            wobble = math.noise(i * 0.7, 2.5) * 0.55
+            lift   = math.noise(i * 0.9, 7.1) * 0.18
+        end
+
+        local desired = startCF.Position:Lerp(goalCF.Position, t)
+        desired = desired + perp * wobble + Vector3.new(0, lift, 0)
+        cur = cur + (desired - cur.Position)
+
         pcall(function() model:PivotTo(cur) end)
+
+        local now = partOf(model)
+        if now then trailItem(now, dir) end
+
         Drag:FireServer(model)
-        task.wait()
+        pause(0.07, 0.15)
     end
 
     busy[model] = nil
@@ -180,20 +250,31 @@ local function settleOnCounter(model, counter)
     local cur = model:GetPivot()
 
     local offsets = {
-        Vector3.new(0.7, 0, 0), Vector3.new(-0.7, 0, 0),
-        Vector3.new(0, 0, 0.7), Vector3.new(0, 0, -0.7),
-        Vector3.new(0.25, 0.25, 0.25), Vector3.new(0, 0, 0),
+        Vector3.new(0.6, 0, 0), Vector3.new(-0.45, 0, 0.3),
+        Vector3.new(0.2, 0, -0.55), Vector3.new(-0.25, 0.2, 0.15),
+        Vector3.new(0, 0, 0),
     }
+    if State.humanize then
+        table.sort(offsets, function() return math.random() > 0.5 end)
+    end
 
     for _, off in ipairs(offsets) do
         if not model.Parent then break end
         local desired = top + off
         cur = cur + (desired - cur.Position)
 
-        tp(CFrame.new(part.Position + Vector3.new(0, 4, 3)))
         pcall(function() model:PivotTo(cur) end)
+
+        local now = partOf(model)
+        if now then
+            local root = rootPart()
+            if root and (root.Position - now.Position).Magnitude > REACH then
+                tp(CFrame.new(now.Position + Vector3.new(0, 3, 3), now.Position))
+            end
+        end
+
         Drag:FireServer(model)
-        task.wait()
+        pause(0.08, 0.18)
     end
 
     busy[model] = nil
@@ -342,31 +423,109 @@ local function priceOf(name)
     return price and price.Value
 end
 
--- // counter + cashier resolution ----------------------------
-local counters = {}
+-- // store resolution ---------------------------------------
+local function storeOf(obj)
+    local node = obj
+    while node and node.Parent do
+        if node.Parent == Stores then
+            return node ~= ShopItems and node or nil
+        end
+        node = node.Parent
+    end
+    return nil
+end
 
-local function refreshCounters()
-    local found = {}
+local function storeContaining(pos)
+    local best, bestVol
     for _, store in ipairs(Stores:GetChildren()) do
-        for _, d in ipairs(store:GetDescendants()) do
-            if d.Name == "Counter" and d:IsA("BasePart") then
-                table.insert(found, d)
+        if store ~= ShopItems and store:IsA("Model") then
+            local ok, cf, size = pcall(function()
+                return store:GetBoundingBox()
+            end)
+            if ok and cf and size then
+                local localPos = cf:PointToObjectSpace(pos)
+                if math.abs(localPos.X) <= size.X / 2 + COUNTER_SLACK
+                    and math.abs(localPos.Y) <= size.Y / 2 + COUNTER_SLACK
+                    and math.abs(localPos.Z) <= size.Z / 2 + COUNTER_SLACK then
+                    local vol = size.X * size.Y * size.Z
+                    if not bestVol or vol < bestVol then
+                        best, bestVol = store, vol
+                    end
+                end
             end
         end
     end
-    if #found > 0 then counters = found end
+    return best
 end
 
-local function nearestCounter(pos)
-    if #counters == 0 then refreshCounters() end
-    local best, bestDist
-    for _, counter in ipairs(counters) do
-        local dist = (counter.Position - pos).Magnitude
-        if not bestDist or dist < bestDist then
-            best, bestDist = counter, dist
+-- // counter + cashier resolution ----------------------------
+local counterCache = {}
+
+local function countersIn(store, near)
+    local cached = counterCache[store]
+    if cached then
+        local alive = false
+        for _, c in ipairs(cached) do
+            if c.Parent then alive = true break end
+        end
+        if alive then
+            if not near then return cached end
+            local sorted = table.clone(cached)
+            table.sort(sorted, function(a, b)
+                return (a.Position - near).Magnitude < (b.Position - near).Magnitude
+            end)
+            return sorted
         end
     end
-    return best
+
+    local found = {}
+    for _, d in ipairs(store:GetDescendants()) do
+        if d.Name == "Counter" and d:IsA("BasePart") then
+            table.insert(found, d)
+        end
+    end
+    if #found > 0 then counterCache[store] = found end
+
+    if near then
+        table.sort(found, function(a, b)
+            return (a.Position - near).Magnitude < (b.Position - near).Magnitude
+        end)
+    end
+    return found
+end
+
+local function counterForItem(item)
+    local part = partOf(item)
+    local pos = part and part.Position or item:GetPivot().Position
+
+    local store = storeOf(item)
+    if store then
+        local list = countersIn(store, pos)
+        if #list > 0 then
+            return list[1], store
+        end
+    end
+
+    local host = storeContaining(pos)
+    if host then
+        local list = countersIn(host, pos)
+        if #list > 0 then
+            return list[1], host
+        end
+    end
+
+    local best, bestDist, bestStore
+    for _, store in ipairs(Stores:GetChildren()) do
+        if store ~= ShopItems then
+            for _, d in ipairs(countersIn(store, pos)) do
+                local dist = (d.Position - pos).Magnitude
+                if not bestDist or dist < bestDist then
+                    best, bestDist, bestStore = d, dist, store
+                end
+            end
+        end
+    end
+    return best, bestStore
 end
 
 local function cashierFor(counter)
@@ -442,7 +601,6 @@ local function cashierAnchor(cashier)
     return cashier.PrimaryPart or cashier:FindFirstChild("Head")
 end
 
--- places the player on the customer side of the register, facing the cashier
 local function standAtRegister(cashier, counter)
     local anchor = cashierAnchor(cashier)
     if not anchor then return false end
@@ -466,10 +624,10 @@ local function standAtRegister(cashier, counter)
 end
 
 local function registerDistance(counter)
-    local char = player.Character
-    if not char or not char.PrimaryPart then return math.huge end
+    local root = rootPart()
+    if not root then return math.huge end
     local base = registerFor(counter) or counter
-    return (char.PrimaryPart.Position - base.Position).Magnitude
+    return (root.Position - base.Position).Magnitude
 end
 
 local function standingOk(counter)
@@ -543,8 +701,7 @@ local function buyOne(name, amount)
         return false
     end
 
-    say("Walking to " .. name .. "...")
-    local counter = nearestCounter(part.Position)
+    local counter, store = counterForItem(storeItem)
     if not counter then
         say("No counter found.")
         notify("No counter found.")
@@ -558,17 +715,36 @@ local function buyOne(name, amount)
         return false
     end
 
-    tp(CFrame.new(part.Position + Vector3.new(0, 4, 3)))
-    w(0.12)
+    -- approach like a shopper: stop short, then reach in
+    say("Walking to " .. name .. "...")
+    local start = partOf(storeItem)
+    if start then
+        local back = (start.Position - counter.Position)
+        back = Vector3.new(back.X, 0, back.Z)
+        if back.Magnitude < 1 then back = Vector3.new(0, 0, 1) end
+        local stand = start.Position + back.Unit * 3.4
+        tp(CFrame.new(Vector3.new(stand.X, start.Position.Y + 3, stand.Z), start.Position))
+    end
+    pause(0.2, 0.4)
+
+    local hum = humanoid()
+    local oldSpeed = hum and hum.WalkSpeed
+    if hum and State.humanize and hum.WalkSpeed > HUMAN_WALK then
+        hum.WalkSpeed = HUMAN_WALK
+    end
 
     say("Grabbing " .. name .. "...")
     local counterTop = CFrame.new(counter.Position + Vector3.new(0, 2.5, 0))
-    if not dragTo(storeItem, counterTop, PATH_STEPS) then
+    local ok = dragTo(storeItem, counterTop, PATH_STEPS)
+    if hum and oldSpeed and State.humanize then hum.WalkSpeed = oldSpeed end
+
+    if not ok then
         say("Couldn't grab " .. name .. ".")
         notify("Couldn't pick the item up.")
         return false
     end
 
+    pause(0.15, 0.3)
     say("Placing " .. name .. " on the counter...")
     local placed = settleOnCounter(storeItem, counter)
     if not placed then
@@ -583,19 +759,33 @@ local function buyOne(name, amount)
         return true
     end
 
+    -- confirm it reached the intended counter, not a neighbour's
+    local seated = partOf(storeItem)
+    if seated and (seated.Position - counter.Position).Magnitude > 12 then
+        local retry, retryStore = counterForItem(storeItem)
+        if retry and retryStore and retry ~= counter then
+            counter = retry
+            counterTop = CFrame.new(counter.Position + Vector3.new(0, 2.5, 0))
+            cashier = cashierFor(counter)
+            dragTo(storeItem, counterTop, PATH_STEPS)
+            settleOnCounter(storeItem, counter)
+        end
+    end
+
+    -- let go, straighten up, then step to the register
+    pause(0.35, 0.6)
     say("Stepping to the register...")
-    if not standAtRegister(cashier, counter) then
+    if not cashier or not standAtRegister(cashier, counter) then
         say("No register found.")
         notify("No register found at that counter.")
         return false
     end
-    w(0.25)
+    pause(0.3, 0.55)
 
-    -- hold the spot before anything is fired
     for _ = 1, 3 do
         if standingOk(counter) then break end
         standAtRegister(cashier, counter)
-        w(0.12)
+        pause(0.12, 0.22)
     end
 
     local chat = { Character = cashier, Name = cashier, ID = idFor(cashier) }
@@ -610,16 +800,16 @@ local function buyOne(name, amount)
     end)
 
     if SetChatting then pcall(function() SetChatting:InvokeServer(1) end) end
+    pause(0.3, 0.6)
 
-    say("Paying " .. name .. "...")
-    for i = 1, 100 do
+    say(("Paying %s at %s..."):format(name, store and store.Name or "counter"))
+    for i = 1, 45 do
         if bought or not State.running then break end
 
-        -- stay planted on the register side, and keep the item seated
-        if i % 3 == 1 then
+        if i % 4 == 1 then
             if not standingOk(counter) then
                 standAtRegister(cashier, counter)
-                w(0.08)
+                pause(0.1, 0.2)
             end
             local still = partOf(storeItem)
             if still and (still.Position - counter.Position).Magnitude > 7 then
@@ -630,7 +820,7 @@ local function buyOne(name, amount)
         end
 
         pcall(function() PlayerChatted:InvokeServer(chat, "ConfirmPurchase") end)
-        w(0.1)
+        pause(0.16, 0.34)
     end
 
     conn:Disconnect()
@@ -644,7 +834,7 @@ local function buyOne(name, amount)
         return true
     end
 
-    w(0.15)
+    pause(0.2, 0.35)
     say("Hauling " .. name .. " home...")
     haulHome(bought)
 
@@ -652,7 +842,7 @@ local function buyOne(name, amount)
         for _ = 1, 4 do
             if not bought.Parent then break end
             pcall(function() Interact:FireServer(bought, "Open box") end)
-            w(0.15)
+            pause(0.15, 0.28)
         end
     end
 
@@ -696,7 +886,7 @@ local function grabLoose()
         return
     end
 
-    local root = player.Character and player.Character.PrimaryPart
+    local root = rootPart()
     local targets = {}
 
     for _, log in ipairs(LogModels:GetChildren()) do
@@ -788,8 +978,8 @@ local reopen = mk("TextButton", {
 mk("UICorner", { CornerRadius = UDim.new(0, 5) }, reopen)
 
 local panel = mk("Frame", {
-    Size = UDim2.fromOffset(300, 566),
-    Position = UDim2.new(0, 12, 0.5, -283),
+    Size = UDim2.fromOffset(300, 598),
+    Position = UDim2.new(0, 12, 0.5, -299),
     BackgroundColor3 = Color3.fromRGB(16, 17, 19),
     BorderSizePixel = 0,
     Active = true,
@@ -890,7 +1080,6 @@ local diag = mk("TextLabel", {
 local itemBtns = {}
 local refreshList
 
--- collects every name that is physically on a shelf right now
 local function collectNames()
     local seen, out = {}, {}
     local function add(n)
@@ -1084,10 +1273,11 @@ mk("UICorner", { CornerRadius = UDim.new(0, 7) }, grabBtn)
 
 toggle("SKIP OWNED", "skipOwned", UDim2.fromOffset(10, 494), true, 134)
 toggle("DING", "ding", UDim2.fromOffset(150, 494), true, 134)
+toggle("HUMANIZE", "humanize", UDim2.fromOffset(10, 526), true, 274)
 
 status = mk("TextLabel", {
     Size = UDim2.new(1, -20, 0, 20),
-    Position = UDim2.fromOffset(10, 528),
+    Position = UDim2.fromOffset(10, 560),
     BackgroundTransparency = 1,
     Text = "Idle · " .. VERSION,
     Font = Enum.Font.Gotham,
@@ -1129,11 +1319,11 @@ buyBtn.MouseButton1Click:Connect(function()
                 for _ = 1, amount do
                     if not State.running then break end
                     buyOne(State.item, amount)
-                    w(0.15)
+                    pause(0.2, 0.4)
                 end
 
                 if State.loopBuy and State.running then
-                    w(0.4)
+                    pause(0.5, 0.9)
                     local price = priceOf(State.item)
                     if price and money() < price then
                         say("Out of money — stopping.")
