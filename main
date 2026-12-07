@@ -1,15 +1,19 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v2.0
+  LT2 · AUTO BUY & HAUL  v2.2
   ------------------------------------------------------------
   • List shows only items currently on a shelf, and only ones
     you can afford (AFFORDABLE toggle shows the rest).
-  • Counter is resolved from the item's OWN store, so it never
-    walks the item to the shop next door.
+  • Checkout is picked as the NEAREST counter-with-register to
+    the item's pickup point, same shop preferred. Display
+    counters are skipped.
+  • Counter, register and cashier are bound together at pick
+    time and never re-rolled mid-run.
+  • Holds the shopkeeper's talk prompt to open the sale prompt,
+    waits for it, then confirms the purchase. Re-talks if the
+    prompt closes.
   • HUMANIZE: walks the character with the humanoid instead of
     teleporting, randomized drag cadence, path wobble, reach
     checks, and hesitation pauses so placement reads as manual.
-  • Stands on the customer side of the register facing the
-    cashier, and holds that spot while paying.
   • Purchase failure still hauls the item home. "GRAB SELECTED"
     skips paying entirely.
   • BUY doubles as STOP while running.
@@ -18,15 +22,17 @@
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v2.0"
+local VERSION = "v2.2"
 
 -- // config -------------------------------------------------
 local SPEED    = 2.5                 -- higher = faster (1 = old speed)
 local PATH_STEPS = 16                -- drag increments shelf -> counter
 local REGISTER_GAP = 3.2             -- studs to stand off the register
-local COUNTER_SLACK = 10             -- extra studs for store bounds test
+local REGISTER_RANGE = 20            -- max counter->register pairing
+local CASHIER_RANGE = 18             -- max counter->cashier pairing
 local REACH = 6                      -- max player-to-item distance allowed
 local HUMAN_WALK = 24                -- walkspeed cap while humanizing
+local TALK_TRIES = 3                 -- attempts to open the sale prompt
 local DING_ID  = "rbxassetid://12221967"
 local EXTRA_NAMES = {
     -- paste the gift's exact name here if it ever fails to appear
@@ -213,7 +219,7 @@ local function dragTo(model, target, steps)
 
         local t = i / n
         if State.humanize then
-            t = t * t * (3 - 2 * t)                       -- ease in/out
+            t = t * t * (3 - 2 * t)
         end
 
         local wobble = 0
@@ -435,129 +441,7 @@ local function storeOf(obj)
     return nil
 end
 
-local function storeContaining(pos)
-    local best, bestVol
-    for _, store in ipairs(Stores:GetChildren()) do
-        if store ~= ShopItems and store:IsA("Model") then
-            local ok, cf, size = pcall(function()
-                return store:GetBoundingBox()
-            end)
-            if ok and cf and size then
-                local localPos = cf:PointToObjectSpace(pos)
-                if math.abs(localPos.X) <= size.X / 2 + COUNTER_SLACK
-                    and math.abs(localPos.Y) <= size.Y / 2 + COUNTER_SLACK
-                    and math.abs(localPos.Z) <= size.Z / 2 + COUNTER_SLACK then
-                    local vol = size.X * size.Y * size.Z
-                    if not bestVol or vol < bestVol then
-                        best, bestVol = store, vol
-                    end
-                end
-            end
-        end
-    end
-    return best
-end
-
--- // counter + cashier resolution ----------------------------
-local counterCache = {}
-
-local function countersIn(store, near)
-    local cached = counterCache[store]
-    if cached then
-        local alive = false
-        for _, c in ipairs(cached) do
-            if c.Parent then alive = true break end
-        end
-        if alive then
-            if not near then return cached end
-            local sorted = table.clone(cached)
-            table.sort(sorted, function(a, b)
-                return (a.Position - near).Magnitude < (b.Position - near).Magnitude
-            end)
-            return sorted
-        end
-    end
-
-    local found = {}
-    for _, d in ipairs(store:GetDescendants()) do
-        if d.Name == "Counter" and d:IsA("BasePart") then
-            table.insert(found, d)
-        end
-    end
-    if #found > 0 then counterCache[store] = found end
-
-    if near then
-        table.sort(found, function(a, b)
-            return (a.Position - near).Magnitude < (b.Position - near).Magnitude
-        end)
-    end
-    return found
-end
-
-local function counterForItem(item)
-    local part = partOf(item)
-    local pos = part and part.Position or item:GetPivot().Position
-
-    local store = storeOf(item)
-    if store then
-        local list = countersIn(store, pos)
-        if #list > 0 then
-            return list[1], store
-        end
-    end
-
-    local host = storeContaining(pos)
-    if host then
-        local list = countersIn(host, pos)
-        if #list > 0 then
-            return list[1], host
-        end
-    end
-
-    local best, bestDist, bestStore
-    for _, store in ipairs(Stores:GetChildren()) do
-        if store ~= ShopItems then
-            for _, d in ipairs(countersIn(store, pos)) do
-                local dist = (d.Position - pos).Magnitude
-                if not bestDist or dist < bestDist then
-                    best, bestDist, bestStore = d, dist, store
-                end
-            end
-        end
-    end
-    return best, bestStore
-end
-
-local function cashierFor(counter)
-    local owner = counter.Parent
-    if owner then
-        local cached = promptCache[owner.Name]
-        if cached and cached.Parent then return cached end
-        if owner:FindFirstChild("Head") then return owner end
-    end
-
-    local best, bestDist
-    for _, store in ipairs(Stores:GetChildren()) do
-        for _, d in ipairs(store:GetDescendants()) do
-            if d:FindFirstChild("Head") and d.PrimaryPart then
-                local dist = (d.PrimaryPart.Position - counter.Position).Magnitude
-                if not bestDist or dist < bestDist then
-                    best, bestDist = d, dist
-                end
-            end
-        end
-    end
-    return best
-end
-
-local function idFor(cashier)
-    if not cashier then return nil end
-    local direct = cashier:FindFirstChild("ID")
-    if direct then return direct end
-    return cashierIDs[cashier.Name]
-end
-
--- // register + standing spot --------------------------------
+-- // register / cashier pairing ------------------------------
 local registerCache = {}
 
 local function isRegisterPart(obj)
@@ -570,7 +454,7 @@ local function isRegisterPart(obj)
     return false
 end
 
-local function registerFor(counter)
+local function registerNear(counter)
     local cached = registerCache[counter]
     if cached and cached.Parent then return cached end
 
@@ -578,7 +462,7 @@ local function registerFor(counter)
     local function consider(obj)
         if not isRegisterPart(obj) then return end
         local dist = (obj.Position - counter.Position).Magnitude
-        if dist > 25 then return end
+        if dist > REGISTER_RANGE then return end
         if not bestDist or dist < bestDist then
             best, bestDist = obj, dist
         end
@@ -596,16 +480,175 @@ local function registerFor(counter)
     return best
 end
 
+local function cashierNear(counter)
+    local owner = counter.Parent
+    if owner then
+        local cached = promptCache[owner.Name]
+        if cached and cached.Parent and cached:FindFirstChild("Head") then
+            local anchor = cached.PrimaryPart or cached:FindFirstChild("Head")
+            if anchor and (anchor.Position - counter.Position).Magnitude <= CASHIER_RANGE then
+                return cached
+            end
+        end
+        if owner:FindFirstChild("Head") and owner.PrimaryPart then
+            if (owner.PrimaryPart.Position - counter.Position).Magnitude <= CASHIER_RANGE then
+                return owner
+            end
+        end
+    end
+
+    local best, bestDist
+    for _, store in ipairs(Stores:GetChildren()) do
+        for _, d in ipairs(store:GetDescendants()) do
+            if d:FindFirstChild("Head") and d.PrimaryPart then
+                local dist = (d.PrimaryPart.Position - counter.Position).Magnitude
+                if dist <= CASHIER_RANGE and (not bestDist or dist < bestDist) then
+                    best, bestDist = d, dist
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function checkoutFor(item)
+    local part = partOf(item)
+    local pos = part and part.Position or item:GetPivot().Position
+    local store = storeOf(item)
+
+    local candidates = {}
+    for _, host in ipairs(Stores:GetChildren()) do
+        if host ~= ShopItems then
+            for _, d in ipairs(host:GetDescendants()) do
+                if d.Name == "Counter" and d:IsA("BasePart") then
+                    local reg = registerNear(d)
+                    if reg then
+                        local cash = cashierNear(d)
+                        if cash then
+                            table.insert(candidates, {
+                                counter = d, register = reg, cashier = cash,
+                                store = host, dist = (d.Position - pos).Magnitude,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if #candidates == 0 then return nil end
+    table.sort(candidates, function(a, b) return a.dist < b.dist end)
+
+    if store then
+        for _, c in ipairs(candidates) do
+            if c.store == store then
+                return c.counter, c.register, c.cashier, c.store, c.dist
+            end
+        end
+    end
+
+    local first = candidates[1]
+    return first.counter, first.register, first.cashier, first.store, first.dist
+end
+
+local function idFor(cashier)
+    if not cashier then return nil end
+    local direct = cashier:FindFirstChild("ID")
+    if direct then return direct end
+    return cashierIDs[cashier.Name]
+end
+
+-- // talking / sale prompt -----------------------------------
+local function talkPrompt(cashier)
+    if not cashier then return nil end
+
+    local best, bestScore = nil, 0
+    for _, d in ipairs(cashier:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Enabled then
+            local text = ((d.ActionText or "") .. " " .. (d.ObjectText or "")
+                .. " " .. d.Name):lower()
+            local s = 1
+            if text:find("talk", 1, true) or text:find("speak", 1, true) then
+                s = 4
+            elseif text:find("shop", 1, true) or text:find("buy", 1, true)
+                or text:find("sale", 1, true) or text:find("dialog", 1, true) then
+                s = 3
+            end
+            if s > bestScore then
+                best, bestScore = d, s
+            end
+        end
+    end
+    return best
+end
+
+local function saleOpen()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiObject") and d.Visible and d.Name ~= "LT2Haul" then
+            local n = d.Name:lower()
+            if n:find("sale", 1, true) or n:find("purchase", 1, true)
+                or n:find("confirm", 1, true) or n:find("checkout", 1, true)
+                or n:find("register", 1, true) or n:find("shopmenu", 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- holds the shopkeeper's prompt exactly like a player would
+local function talkTo(cashier)
+    local prompt = talkPrompt(cashier)
+    if prompt then
+        local hold = math.clamp(prompt.HoldDuration or 0.25, 0, 1.2)
+        pcall(function() prompt:InputHoldBegin() end)
+        task.wait(hold + 0.08)
+        pcall(function() prompt:InputHoldEnd() end)
+        return true
+    end
+
+    -- no prompt exposed: fall back to the interaction remote
+    pcall(function() Interact:FireServer(cashier, "Talk") end)
+    pcall(function() Interact:FireServer(cashier) end)
+    return false
+end
+
+-- opens the sale prompt, retrying and re-planting between attempts
+local function openSale(cashier, counter, register)
+    for _ = 1, TALK_TRIES do
+        if not State.running then return false end
+        if not standingOk(counter, register) then
+            standAtRegister(cashier, counter, register)
+            pause(0.12, 0.22)
+        end
+
+        say("Talking to " .. cashier.Name .. "...")
+        talkTo(cashier)
+        if SetChatting then pcall(function() SetChatting:InvokeServer(1) end) end
+
+        for _ = 1, 25 do
+            if not State.running then return false end
+            if saleOpen() then return true end
+            task.wait(0.1)
+        end
+        pause(0.3, 0.5)
+    end
+    return false
+end
+
+-- // standing spot -------------------------------------------
 local function cashierAnchor(cashier)
     if not cashier then return nil end
     return cashier.PrimaryPart or cashier:FindFirstChild("Head")
 end
 
-local function standAtRegister(cashier, counter)
+function standAtRegister(cashier, counter, register)
     local anchor = cashierAnchor(cashier)
     if not anchor then return false end
 
-    local base = registerFor(counter) or counter
+    local base = register or registerNear(counter) or counter
 
     local dir = base.Position - anchor.Position
     dir = Vector3.new(dir.X, 0, dir.Z)
@@ -623,15 +666,11 @@ local function standAtRegister(cashier, counter)
     return true
 end
 
-local function registerDistance(counter)
+function standingOk(counter, register)
     local root = rootPart()
-    if not root then return math.huge end
-    local base = registerFor(counter) or counter
-    return (root.Position - base.Position).Magnitude
-end
-
-local function standingOk(counter)
-    return registerDistance(counter) <= 7
+    if not root then return false end
+    local base = register or registerNear(counter) or counter
+    return (root.Position - base.Position).Magnitude <= 7
 end
 
 -- // core ----------------------------------------------------
@@ -701,21 +740,16 @@ local function buyOne(name, amount)
         return false
     end
 
-    local counter, store = counterForItem(storeItem)
+    local counter, register, cashier, store, dist = checkoutFor(storeItem)
     if not counter then
-        say("No counter found.")
-        notify("No counter found.")
+        say("No usable checkout found.")
+        notify("No counter with a register and cashier was found.")
         return false
     end
 
-    local cashier = cashierFor(counter)
-    if not cashier then
-        say("No cashier at counter.")
-        notify("No cashier found near that counter.")
-        return false
-    end
+    say(("Checkout: %s (%d studs)"):format(
+        store and store.Name or "counter", math.floor(dist)))
 
-    -- approach like a shopper: stop short, then reach in
     say("Walking to " .. name .. "...")
     local start = partOf(storeItem)
     if start then
@@ -759,23 +793,21 @@ local function buyOne(name, amount)
         return true
     end
 
-    -- confirm it reached the intended counter, not a neighbour's
-    local seated = partOf(storeItem)
-    if seated and (seated.Position - counter.Position).Magnitude > 12 then
-        local retry, retryStore = counterForItem(storeItem)
-        if retry and retryStore and retry ~= counter then
-            counter = retry
-            counterTop = CFrame.new(counter.Position + Vector3.new(0, 2.5, 0))
-            cashier = cashierFor(counter)
-            dragTo(storeItem, counterTop, PATH_STEPS)
-            settleOnCounter(storeItem, counter)
-        end
+    local reCounter, reRegister, reCashier, reStore = checkoutFor(storeItem)
+    if reCounter and reCounter ~= counter then
+        counter = reCounter
+        register = reRegister
+        cashier = reCashier
+        store = reStore
+        counterTop = CFrame.new(counter.Position + Vector3.new(0, 2.5, 0))
+        say(("Re-routing to %s..."):format(store and store.Name or "counter"))
+        dragTo(storeItem, counterTop, PATH_STEPS)
+        settleOnCounter(storeItem, counter)
     end
 
-    -- let go, straighten up, then step to the register
     pause(0.35, 0.6)
     say("Stepping to the register...")
-    if not cashier or not standAtRegister(cashier, counter) then
+    if not cashier or not standAtRegister(cashier, counter, register) then
         say("No register found.")
         notify("No register found at that counter.")
         return false
@@ -783,10 +815,18 @@ local function buyOne(name, amount)
     pause(0.3, 0.55)
 
     for _ = 1, 3 do
-        if standingOk(counter) then break end
-        standAtRegister(cashier, counter)
+        if standingOk(counter, register) then break end
+        standAtRegister(cashier, counter, register)
         pause(0.12, 0.22)
     end
+
+    -- talk first so the game opens the sale prompt
+    local opened = openSale(cashier, counter, register)
+    if not opened then
+        say("Sale prompt didn't open — trying to buy anyway.")
+        notify("Couldn't open the sale prompt; attempting the purchase regardless.")
+    end
+    pause(0.2, 0.4)
 
     local chat = { Character = cashier, Name = cashier, ID = idFor(cashier) }
     local bought
@@ -799,23 +839,25 @@ local function buyOne(name, amount)
         end
     end)
 
-    if SetChatting then pcall(function() SetChatting:InvokeServer(1) end) end
-    pause(0.3, 0.6)
-
     say(("Paying %s at %s..."):format(name, store and store.Name or "counter"))
     for i = 1, 45 do
         if bought or not State.running then break end
 
         if i % 4 == 1 then
-            if not standingOk(counter) then
-                standAtRegister(cashier, counter)
+            if not standingOk(counter, register) then
+                standAtRegister(cashier, counter, register)
                 pause(0.1, 0.2)
             end
             local still = partOf(storeItem)
             if still and (still.Position - counter.Position).Magnitude > 7 then
                 dragTo(storeItem, counterTop, 6)
                 settleOnCounter(storeItem, counter)
-                standAtRegister(cashier, counter)
+                standAtRegister(cashier, counter, register)
+            end
+            -- prompt dropped? reopen it before continuing
+            if not saleOpen() then
+                say("Sale prompt closed — reopening...")
+                openSale(cashier, counter, register)
             end
         end
 
