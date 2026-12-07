@@ -1,17 +1,27 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v1.5
+  LT2 · AUTO BUY & HAUL  v1.7
   ------------------------------------------------------------
   • List shows only items currently on a shelf, and only ones
     you can afford (AFFORDABLE toggle shows the rest).
-  • Picks items off the shelf, drops them on the counter, pays
-    the cashier, then drags the purchase onto your plot.
+  • Picks items off the shelf, walks them onto the counter in
+    stepped drag increments, settles them, then pays.
   • Purchase failure still hauls the item home. "GRAB SELECTED"
     skips paying entirely.
   • BUY doubles as STOP while running.
+  • DING on every completed task. SKIP OWNED avoids re-buying
+    things already on your plot.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v1.5"
+local VERSION = "v1.7"
+
+-- // config -------------------------------------------------
+local SPEED    = 2.5                 -- higher = faster (1 = old speed)
+local PATH_STEPS = 16                -- drag increments shelf -> counter
+local DING_ID  = "rbxassetid://12221967"
+local EXTRA_NAMES = {
+    -- paste the gift's exact name here if it ever fails to appear
+}
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -19,6 +29,7 @@ end
 
 local Players = game:GetService("Players")
 local RS      = game:GetService("ReplicatedStorage")
+local SS      = game:GetService("SoundService")
 local player  = Players.LocalPlayer
 
 local Interaction   = RS:WaitForChild("Interaction")
@@ -38,12 +49,16 @@ local LogModels    = workspace:WaitForChild("LogModels")
 local Properties   = workspace:WaitForChild("Properties")
 
 local State = {
-    item = nil, unbox = true, affordable = true,
+    item = nil, unbox = true, affordable = true, ding = true, skipOwned = true,
     loopBuy = false, autoHaul = false, running = false, slot = 0,
 }
 local busy  = {}
 local queue = {}
 local working = false
+
+local function w(seconds)
+    task.wait((seconds or 0) / SPEED)
+end
 
 -- // cashier registry ---------------------------------------
 local cashierIDs  = {}
@@ -61,6 +76,21 @@ end)
 -- // helpers -------------------------------------------------
 local function notify(text)
     pcall(function() SendNotice:Fire(text) end)
+end
+
+local dingSound = Instance.new("Sound")
+dingSound.Name = "LT2Ding"
+dingSound.SoundId = DING_ID
+dingSound.Volume = 0.55
+dingSound.Parent = SS
+
+local function ding()
+    if not State.ding then return end
+    pcall(function()
+        dingSound:Stop()
+        dingSound.TimePosition = 0
+        dingSound:Play()
+    end)
 end
 
 local function money()
@@ -102,6 +132,8 @@ local function partOf(model)
         or model:FindFirstChildWhichIsA("BasePart", true)
 end
 
+-- walks a model toward a target CFrame in visible increments, firing the
+-- drag remote every step so the server tracks the movement itself
 local function dragTo(model, target, steps)
     if busy[model] then return false end
     local part = partOf(model)
@@ -110,22 +142,62 @@ local function dragTo(model, target, steps)
     busy[model] = true
     model.PrimaryPart = part
 
+    local startCF = model:GetPivot()
+    local goalCF  = target or startCF
+    local cur     = startCF
+    local n       = math.max(steps or PATH_STEPS, 3)
     local survived = true
-    for _ = 1, steps or 12 do
+
+    for i = 1, n do
         if not model.Parent then
             survived = false
             break
         end
-        tp(CFrame.new(part.Position + Vector3.new(0, 5, 5)))
+
+        local desired = startCF:Lerp(goalCF, i / n)
+        cur = cur + (desired.Position - cur.Position)
+
+        tp(CFrame.new(part.Position + Vector3.new(0, 4, 3)))
+        pcall(function() model:PivotTo(cur) end)
         Drag:FireServer(model)
-        if target then
-            pcall(function() model:PivotTo(target) end)
-        end
         task.wait()
     end
 
     busy[model] = nil
     return survived
+end
+
+-- nudges the item around on the counter so the game registers placement
+local function settleOnCounter(model, counter)
+    local part = partOf(model)
+    if not part then return false end
+
+    busy[model] = true
+    local top = counter.Position + Vector3.new(0, 2.5, 0)
+    local cur = model:GetPivot()
+
+    local offsets = {
+        Vector3.new(0.7, 0, 0), Vector3.new(-0.7, 0, 0),
+        Vector3.new(0, 0, 0.7), Vector3.new(0, 0, -0.7),
+        Vector3.new(0.25, 0.25, 0.25), Vector3.new(0, 0, 0),
+    }
+
+    for _, off in ipairs(offsets) do
+        if not model.Parent then break end
+        local desired = top + off
+        cur = cur + (desired - cur.Position)
+
+        tp(CFrame.new(part.Position + Vector3.new(0, 4, 3)))
+        pcall(function() model:PivotTo(cur) end)
+        Drag:FireServer(model)
+        task.wait()
+    end
+
+    busy[model] = nil
+
+    local now = partOf(model)
+    if not now then return false end
+    return (now.Position - counter.Position).Magnitude <= 6
 end
 
 local function enqueue(fn)
@@ -216,7 +288,6 @@ local function findStoreItem(name)
     end
     if best then return best end
 
-    -- last resort: whole workspace, exact-ish matches only
     for _, obj in ipairs(workspace:GetDescendants()) do
         local cand = candidate(obj)
         if cand and partOf(cand) then
@@ -241,6 +312,25 @@ local function findLoose(name)
         end
     end
     return best
+end
+
+local function ownedOnPlot(name)
+    local plot = getPlot()
+    if not plot then return 0 end
+    local origin = plot.OriginSquare.Position
+    local count = 0
+    for _, container in ipairs({ PlayerModels, LogModels }) do
+        for _, obj in ipairs(container:GetChildren()) do
+            local part = partOf(obj)
+            local owner = obj:FindFirstChild("Owner")
+            if part and owner and owner.Value == player and score(obj, name) >= 2 then
+                if (part.Position - origin).Magnitude < 45 then
+                    count = count + 1
+                end
+            end
+        end
+    end
+    return count
 end
 
 local function priceOf(name)
@@ -305,21 +395,33 @@ local function idFor(cashier)
     return cashierIDs[cashier.Name]
 end
 
+-- // standing in purchase range ------------------------------
+local function standBy(cashier, counter)
+    local anchor = cashier and (cashier.PrimaryPart or cashier:FindFirstChild("Head"))
+    if not anchor then return end
+    local mid = (anchor.Position + counter.Position) * 0.5
+    local fromCounter = (mid - counter.Position)
+    local flat = Vector3.new(fromCounter.X, 0, fromCounter.Z)
+    if flat.Magnitude < 0.1 then flat = Vector3.new(0, 0, 1) end
+    local spot = counter.Position + flat.Unit * math.min(flat.Magnitude, 3)
+    tp(CFrame.new(spot + Vector3.new(0, 3, 0), anchor.Position))
+end
+
 -- // core ----------------------------------------------------
-local status  -- forward declaration
+local status
 local function say(text)
     if status then status.Text = text end
 end
 
 local function haulHome(model)
-    dragTo(model, plotCF(), 20)
+    dragTo(model, plotCF(), 12)
     local plot = getPlot()
     if plot then
         tp(CFrame.new(plot.OriginSquare.Position + Vector3.new(0, 6, 0)))
     end
 end
 
-local function buyOne(name)
+local function buyOne(name, amount)
     if not getPlot() then
         say("No plot owned.")
         notify("You need a plot first.")
@@ -333,6 +435,12 @@ local function buyOne(name)
         return false
     end
 
+    if State.skipOwned and ownedOnPlot(name) >= math.max(amount or 1, 1) then
+        ding()
+        say(name .. " already on plot — skipped.")
+        return true
+    end
+
     say("Locating " .. name .. "...")
     local storeItem = findStoreItem(name)
 
@@ -341,6 +449,7 @@ local function buyOne(name)
         if loose then
             say("Fetching loose " .. name .. "...")
             haulHome(loose)
+            ding()
             return true
         end
 
@@ -380,15 +489,34 @@ local function buyOne(name)
         return false
     end
 
-    tp(CFrame.new(part.Position + Vector3.new(0, 5, 4)))
-    task.wait(0.35)
+    tp(CFrame.new(part.Position + Vector3.new(0, 4, 3)))
+    w(0.12)
 
     say("Grabbing " .. name .. "...")
-    if not dragTo(storeItem, CFrame.new(counter.Position + Vector3.new(0, 3, 0)), 16) then
+    local counterTop = CFrame.new(counter.Position + Vector3.new(0, 2.5, 0))
+    if not dragTo(storeItem, counterTop, PATH_STEPS) then
         say("Couldn't grab " .. name .. ".")
         notify("Couldn't pick the item up.")
         return false
     end
+
+    say("Placing " .. name .. " on the counter...")
+    local placed = settleOnCounter(storeItem, counter)
+    if not placed then
+        -- one more pass: re-walk the last stretch and settle again
+        dragTo(storeItem, counterTop, 8)
+        placed = settleOnCounter(storeItem, counter)
+    end
+    if not placed then
+        say(name .. " won't sit on the counter — hauling anyway.")
+        notify("Couldn't seat it on the counter — hauling it home instead.")
+        haulHome(storeItem)
+        ding()
+        return true
+    end
+
+    standBy(cashier, counter)
+    w(0.2)
 
     local chat = { Character = cashier, Name = cashier, ID = idFor(cashier) }
     local bought
@@ -404,10 +532,18 @@ local function buyOne(name)
     if SetChatting then pcall(function() SetChatting:InvokeServer(1) end) end
 
     say("Paying " .. name .. "...")
-    for _ = 1, 80 do
-        if bought then break end
+    for i = 1, 100 do
+        if bought or not State.running then break end
+        if i % 5 == 1 then
+            standBy(cashier, counter)
+            local still = partOf(storeItem)
+            if still and (still.Position - counter.Position).Magnitude > 7 then
+                dragTo(storeItem, counterTop, 6)
+                settleOnCounter(storeItem, counter)
+            end
+        end
         pcall(function() PlayerChatted:InvokeServer(chat, "ConfirmPurchase") end)
-        task.wait(0.25)
+        w(0.1)
     end
 
     conn:Disconnect()
@@ -417,21 +553,23 @@ local function buyOne(name)
         say("Payment bounced — hauling anyway.")
         notify("Purchase didn't register — hauling it home anyway.")
         haulHome(storeItem)
+        ding()
         return true
     end
 
-    task.wait(0.4)
+    w(0.15)
     say("Hauling " .. name .. " home...")
     haulHome(bought)
 
     if State.unbox then
-        for _ = 1, 5 do
+        for _ = 1, 4 do
             if not bought.Parent then break end
             pcall(function() Interact:FireServer(bought, "Open box") end)
-            task.wait(0.35)
+            w(0.15)
         end
     end
 
+    ding()
     return true
 end
 
@@ -457,7 +595,10 @@ local function grabSelected()
 
     say("Fetching " .. State.item .. "...")
     notify("Fetching " .. State.item .. "...")
-    enqueue(function() haulHome(obj) end)
+    enqueue(function()
+        haulHome(obj)
+        ding()
+    end)
 end
 
 -- // grab all loose ------------------------------------------
@@ -497,7 +638,10 @@ local function grabLoose()
 
     for _, model in ipairs(targets) do
         local target = plotCF()
-        enqueue(function() dragTo(model, target, 14) end)
+        enqueue(function()
+            dragTo(model, target, 10)
+            ding()
+        end)
     end
 end
 
@@ -506,7 +650,10 @@ local function autoHaulHook(model)
     if not State.autoHaul or busy[model] or not partOf(model) then return end
     local target = plotCF()
     if not target then return end
-    enqueue(function() dragTo(model, target, 14) end)
+    enqueue(function()
+        dragTo(model, target, 10)
+        ding()
+    end)
 end
 
 local function watch(container)
@@ -514,7 +661,7 @@ local function watch(container)
         task.spawn(function()
             local owner = obj:WaitForChild("Owner", 6)
             if owner and owner.Value == player then
-                task.wait(0.5)
+                task.wait(0.35)
                 autoHaulHook(obj)
             end
         end)
@@ -554,8 +701,8 @@ local reopen = mk("TextButton", {
 mk("UICorner", { CornerRadius = UDim.new(0, 5) }, reopen)
 
 local panel = mk("Frame", {
-    Size = UDim2.fromOffset(300, 548),
-    Position = UDim2.new(0, 12, 0.5, -274),
+    Size = UDim2.fromOffset(300, 566),
+    Position = UDim2.new(0, 12, 0.5, -283),
     BackgroundColor3 = Color3.fromRGB(16, 17, 19),
     BorderSizePixel = 0,
     Active = true,
@@ -656,40 +803,62 @@ local diag = mk("TextLabel", {
 local itemBtns = {}
 local refreshList
 
-refreshList = function()
-    for _, btn in ipairs(itemBtns) do btn:Destroy() end
-    itemBtns = {}
-
-    local present, rawCount = {}, 0
-    for _, obj in ipairs(Stores:GetDescendants()) do
-        local bn = boxNameOf(obj)
-        if bn then
-            rawCount = rawCount + 1
-            present[norm(bn)] = true
-        end
-        if obj:IsA("Model") then present[norm(obj.Name)] = true end
+-- collects every name that is physically on a shelf right now
+local function collectNames()
+    local seen, out = {}, {}
+    local function add(n)
+        if not n or n == "" then return end
+        local k = norm(n)
+        if seen[k] then return end
+        seen[k] = true
+        table.insert(out, n)
     end
 
-    local filter = search.Text:lower()
-    local names = {}
+    local present = {}
+    for _, obj in ipairs(Stores:GetDescendants()) do
+        add(boxNameOf(obj))
+        if obj:IsA("Model") then present[norm(obj.Name)] = true end
+        if obj:IsA("Model") and obj.Name:lower():find("gift", 1, true) then
+            add(obj.Name)
+        end
+    end
 
     for _, info in ipairs(ItemInfo:GetChildren()) do
         local n = info:FindFirstChild("ItemName")
         local name = n and n.Value or info.Name
-        local price = info:FindFirstChild("Price")
-        if name and price and present[norm(name)] then
-            local affordable = price.Value <= money()
-            if (not State.affordable or affordable)
-                and (filter == "" or name:lower():find(filter, 1, true)) then
-                table.insert(names, name)
-            end
+        if present[norm(name)] then add(name) end
+    end
+
+    for _, n in ipairs(EXTRA_NAMES) do add(n) end
+    return out
+end
+
+refreshList = function()
+    for _, btn in ipairs(itemBtns) do btn:Destroy() end
+    itemBtns = {}
+
+    local names = collectNames()
+    local filter = search.Text:lower()
+    local shown = {}
+
+    for _, name in ipairs(names) do
+        local price = priceOf(name)
+        local affordable = (not price) or price <= money()
+        local match = filter == "" or name:lower():find(filter, 1, true)
+        if match and (not State.affordable or affordable) then
+            table.insert(shown, name)
         end
     end
-    table.sort(names)
+    table.sort(shown)
 
-    for i, name in ipairs(names) do
+    for i, name in ipairs(shown) do
         local price = priceOf(name)
-        local short = (price or 0) > money()
+        local short = price and price > money()
+        local label = price
+            and ("  %s   ·   $%s%s"):format(name, tostring(price),
+                short and ("   -$" .. tostring(price - money())) or "")
+            or ("  %s   ·   $?"):format(name)
+
         local btn = mk("TextButton", {
             Size = UDim2.new(1, -8, 0, 24),
             Position = UDim2.fromOffset(4, (i - 1) * 26 + 4),
@@ -697,9 +866,7 @@ refreshList = function()
                 and Color3.fromRGB(38, 66, 46)
                 or Color3.fromRGB(30, 32, 35),
             BorderSizePixel = 0,
-            Text = ("  %s   ·   $%s%s"):format(
-                name, price and tostring(price) or "?",
-                short and ("   -$" .. tostring((price or 0) - money())) or ""),
+            Text = label,
             Font = Enum.Font.Gotham,
             TextSize = 11,
             TextColor3 = short
@@ -715,8 +882,8 @@ refreshList = function()
         end)
     end
 
-    list.CanvasSize = UDim2.fromOffset(0, #names * 26 + 8)
-    diag.Text = ("%d on shelves · %d shown"):format(rawCount, #names)
+    list.CanvasSize = UDim2.fromOffset(0, #shown * 26 + 8)
+    diag.Text = ("%d on shelves · %d shown"):format(#names, #shown)
 end
 
 local selLbl = mk("TextLabel", {
@@ -828,11 +995,12 @@ local grabBtn = mk("TextButton", {
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 7) }, grabBtn)
 
-toggle("AUTO HAUL", "autoHaul", UDim2.fromOffset(10, 494), false)
+toggle("SKIP OWNED", "skipOwned", UDim2.fromOffset(10, 494), true, 134)
+toggle("DING", "ding", UDim2.fromOffset(150, 494), true, 134)
 
 status = mk("TextLabel", {
     Size = UDim2.new(1, -20, 0, 20),
-    Position = UDim2.fromOffset(10, 522),
+    Position = UDim2.fromOffset(10, 528),
     BackgroundTransparency = 1,
     Text = "Idle · " .. VERSION,
     Font = Enum.Font.Gotham,
@@ -848,6 +1016,7 @@ local function stopRun()
     buyBtn.Text = "BUY & HAUL TO PLOT"
     buyBtn.BackgroundColor3 = Color3.fromRGB(45, 120, 66)
     say("Stopped.")
+    ding()
 end
 
 buyBtn.MouseButton1Click:Connect(function()
@@ -872,12 +1041,12 @@ buyBtn.MouseButton1Click:Connect(function()
             repeat
                 for _ = 1, amount do
                     if not State.running then break end
-                    buyOne(State.item)
-                    task.wait(0.4)
+                    buyOne(State.item, amount)
+                    w(0.15)
                 end
 
                 if State.loopBuy and State.running then
-                    task.wait(1)
+                    w(0.4)
                     local price = priceOf(State.item)
                     if price and money() < price then
                         say("Out of money — stopping.")
@@ -896,6 +1065,7 @@ buyBtn.MouseButton1Click:Connect(function()
 
         if ok then
             say("Done · " .. VERSION)
+            ding()
         else
             say("Error: " .. tostring(err))
             warn("[LT2Haul] " .. tostring(err))
@@ -929,6 +1099,7 @@ local function destroy()
     State.running = false
     State.autoHaul = false
     pcall(function() gui:Destroy() end)
+    pcall(function() dingSound:Destroy() end)
     getgenv().LT2Haul = nil
 end
 
@@ -939,13 +1110,13 @@ task.spawn(function()
     while gui.Parent do
         moneyLbl.Text = "$" .. tostring(money())
         selLbl.Text = "Selected: " .. (State.item or "none")
-        task.wait(0.5)
+        task.wait(0.4)
     end
 end)
 
 task.spawn(function()
     while gui.Parent do
-        task.wait(5)
+        task.wait(4)
         if not State.running then refreshList() end
     end
 end)
