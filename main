@@ -1,14 +1,16 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v1.1
+  LT2 · AUTO BUY & HAUL  v1.3
   ------------------------------------------------------------
-  • Picks store items off the shelf, drops them on the counter,
-    pays the cashier, then drags the purchase onto your plot.
-  • "GRAB ALL LOOSE" hauls every loose log / dropped item that is
-    yours (or unowned nearby) back to your plot.
-  • AUTO HAUL watches for anything you come to own and brings it
-    to your plot automatically.
+  • Every purchasable item in the game is listed. Sold-out
+    items are marked and waited on instead of hidden.
+  • Picks items off the shelf, drops them on the counter, pays
+    the cashier, then drags the purchase onto your plot.
+  • "GRAB ALL LOOSE" hauls your loose logs / nearby drops home.
+  • AUTO HAUL brings anything you come to own to your plot.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
+
+local VERSION = "v1.3"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -24,6 +26,7 @@ local Interact      = Interaction:WaitForChild("ClientInteracted")
 local NPCDialog     = RS:WaitForChild("NPCDialog")
 local PlayerChatted = NPCDialog:WaitForChild("PlayerChatted")
 local SetChatting   = NPCDialog:FindFirstChild("SetChattingValue")
+local PromptChat    = NPCDialog:WaitForChild("PromptChat")
 local ItemInfo      = RS:WaitForChild("ClientItemInfo")
 local SendNotice    = RS:WaitForChild("Notices"):WaitForChild("SendUserNotice")
 
@@ -40,6 +43,19 @@ local State = {
 local busy  = {}
 local queue = {}
 local working = false
+
+-- // cashier registry ---------------------------------------
+local cashierIDs  = {}
+local promptCache = {}
+
+pcall(function()
+    PromptChat.OnClientEvent:Connect(function(_, cashier)
+        if typeof(cashier) ~= "Instance" then return end
+        local id = cashier:FindFirstChild("ID")
+        if id then cashierIDs[cashier.Name] = id end
+        promptCache[cashier.Name] = cashier
+    end)
+end)
 
 -- // helpers -------------------------------------------------
 local function notify(text)
@@ -125,7 +141,18 @@ local function enqueue(fn)
     end)
 end
 
--- // store data ---------------------------------------------
+-- // item data ----------------------------------------------
+local function itemNameOf(info)
+    local n = info:FindFirstChild("ItemName")
+    return n and n.Value or info.Name
+end
+
+local function priceOf(name)
+    local info = ItemInfo:FindFirstChild(name)
+    local price = info and info:FindFirstChild("Price")
+    return price and price.Value
+end
+
 local function findStoreItem(name)
     for _, obj in ipairs(ShopItems:GetChildren()) do
         local box = obj:FindFirstChild("BoxItemName")
@@ -136,38 +163,60 @@ local function findStoreItem(name)
     return nil
 end
 
-local function priceOf(name)
-    local info = ItemInfo:FindFirstChild(name)
-    local price = info and info:FindFirstChild("Price")
-    return price and price.Value
-end
+-- // counter + cashier resolution ----------------------------
+local counters = {}
 
-local cashiers = {}
-local function refreshCashiers()
-    local list = {}
+local function refreshCounters()
+    local found = {}
     for _, store in ipairs(Stores:GetChildren()) do
         for _, d in ipairs(store:GetDescendants()) do
-            if d:FindFirstChild("Head") and d:FindFirstChild("ID") then
-                table.insert(list, d)
+            if d.Name == "Counter" and d:IsA("BasePart") then
+                table.insert(found, d)
             end
         end
     end
-    if #list > 0 then cashiers = list end
+    if #found > 0 then counters = found end
 end
 
-local function nearestCashier(pos)
-    if #cashiers == 0 then refreshCashiers() end
+local function nearestCounter(pos)
+    if #counters == 0 then refreshCounters() end
     local best, bestDist
-    for _, c in ipairs(cashiers) do
-        local head = c:FindFirstChild("Head")
-        if head and c:FindFirstChild("ID") then
-            local dist = (head.Position - pos).Magnitude
-            if not bestDist or dist < bestDist then
-                best, bestDist = c, dist
+    for _, counter in ipairs(counters) do
+        local dist = (counter.Position - pos).Magnitude
+        if not bestDist or dist < bestDist then
+            best, bestDist = counter, dist
+        end
+    end
+    return best
+end
+
+local function cashierFor(counter)
+    local owner = counter.Parent
+    if owner then
+        local cached = promptCache[owner.Name]
+        if cached and cached.Parent then return cached end
+        if owner:FindFirstChild("Head") then return owner end
+    end
+
+    local best, bestDist
+    for _, store in ipairs(Stores:GetChildren()) do
+        for _, d in ipairs(store:GetDescendants()) do
+            if d:FindFirstChild("Head") and d.PrimaryPart then
+                local dist = (d.PrimaryPart.Position - counter.Position).Magnitude
+                if not bestDist or dist < bestDist then
+                    best, bestDist = d, dist
+                end
             end
         end
     end
     return best
+end
+
+local function idFor(cashier)
+    if not cashier then return nil end
+    local direct = cashier:FindFirstChild("ID")
+    if direct then return direct end
+    return cashierIDs[cashier.Name]
 end
 
 -- // core: buy one, haul it, unbox ---------------------------
@@ -185,8 +234,9 @@ local function buyOne(name)
 
     local storeItem = findStoreItem(name)
     if not storeItem then
-        notify(("%s is out of stock, waiting for restock..."):format(name))
-        for _ = 1, 120 do
+        notify(("%s is sold out, waiting for restock..."):format(name))
+        for _ = 1, 300 do
+            if not State.running and not State.loopBuy then break end
             task.wait(0.1)
             storeItem = findStoreItem(name)
             if storeItem then break end
@@ -198,14 +248,15 @@ local function buyOne(name)
     end
 
     local pos = storeItem.PrimaryPart.Position
-    local cashier = nearestCashier(pos)
-    if not cashier then
-        notify("No cashier found.")
-        return false
-    end
-    local counter = cashier.Parent:FindFirstChild("Counter")
+    local counter = nearestCounter(pos)
     if not counter then
         notify("No counter found.")
+        return false
+    end
+
+    local cashier = cashierFor(counter)
+    if not cashier then
+        notify("No cashier found near that counter.")
         return false
     end
 
@@ -217,8 +268,10 @@ local function buyOne(name)
         return false
     end
 
-    local chat = { Character = cashier, Name = cashier, ID = cashier.ID }
+    local id = idFor(cashier)
+    local chat = { Character = cashier, Name = cashier, ID = id }
     local bought
+
     local conn = PlayerModels.ChildAdded:Connect(function(obj)
         local owner = obj:WaitForChild("Owner", 5)
         local box = obj:WaitForChild("PurchasedBoxItemName", 5)
@@ -229,7 +282,7 @@ local function buyOne(name)
 
     if SetChatting then pcall(function() SetChatting:InvokeServer(1) end) end
 
-    for _ = 1, 60 do
+    for _ = 1, 80 do
         if bought then break end
         pcall(function() PlayerChatted:InvokeServer(chat, "ConfirmPurchase") end)
         task.wait(0.25)
@@ -340,11 +393,11 @@ local function mk(class, props, parent)
 end
 
 local reopen = mk("TextButton", {
-    Size = UDim2.fromOffset(78, 22),
+    Size = UDim2.fromOffset(96, 22),
     Position = UDim2.fromOffset(12, 12),
     BackgroundColor3 = Color3.fromRGB(24, 26, 29),
     BorderSizePixel = 0,
-    Text = "LT2 HAUL",
+    Text = "LT2 HAUL " .. VERSION,
     Font = Enum.Font.GothamBold,
     TextSize = 11,
     TextColor3 = Color3.fromRGB(190, 255, 200),
@@ -370,12 +423,13 @@ local header = mk("Frame", {
 mk("UICorner", { CornerRadius = UDim.new(0, 8) }, header)
 
 mk("TextLabel", {
-    Size = UDim2.new(1, -120, 1, 0),
+    Size = UDim2.new(1, -124, 1, 0),
     Position = UDim2.fromOffset(10, 0),
     BackgroundTransparency = 1,
-    Text = "LT2 · BUY & HAUL",
+    Text = "LT2 · BUY & HAUL " .. VERSION,
+    TextTruncate = Enum.TextTruncate.AtEnd,
     Font = Enum.Font.GothamBold,
-    TextSize = 13,
+    TextSize = 12,
     TextColor3 = Color3.fromRGB(235, 236, 238),
     TextXAlignment = Enum.TextXAlignment.Left,
 }, header)
@@ -447,15 +501,21 @@ refreshList = function()
     for _, btn in ipairs(itemBtns) do btn:Destroy() end
     itemBtns = {}
 
-    local filter = search.Text:lower()
-    local names, seen = {}, {}
-
+    local stocked = {}
     for _, obj in ipairs(ShopItems:GetChildren()) do
         local box = obj:FindFirstChild("BoxItemName")
-        if box and box.Value and not seen[box.Value] then
-            seen[box.Value] = true
-            if filter == "" or box.Value:lower():find(filter, 1, true) then
-                table.insert(names, box.Value)
+        if box and box.Value then stocked[box.Value] = true end
+    end
+
+    local filter = search.Text:lower()
+    local names = {}
+
+    for _, info in ipairs(ItemInfo:GetChildren()) do
+        local name = itemNameOf(info)
+        local price = info:FindFirstChild("Price")
+        if name and price then
+            if filter == "" or name:lower():find(filter, 1, true) then
+                table.insert(names, name)
             end
         end
     end
@@ -463,6 +523,7 @@ refreshList = function()
 
     for i, name in ipairs(names) do
         local price = priceOf(name)
+        local have = stocked[name]
         local btn = mk("TextButton", {
             Size = UDim2.new(1, -8, 0, 24),
             Position = UDim2.fromOffset(4, (i - 1) * 26 + 4),
@@ -470,10 +531,13 @@ refreshList = function()
                 and Color3.fromRGB(38, 66, 46)
                 or Color3.fromRGB(30, 32, 35),
             BorderSizePixel = 0,
-            Text = ("  %s   ·   $%s"):format(name, price and tostring(price) or "?"),
+            Text = ("  %s   ·   $%s%s"):format(
+                name, price and tostring(price) or "?", have and "" or "   (out)"),
             Font = Enum.Font.Gotham,
             TextSize = 11,
-            TextColor3 = Color3.fromRGB(215, 216, 219),
+            TextColor3 = have
+                and Color3.fromRGB(215, 216, 219)
+                or Color3.fromRGB(130, 132, 136),
             TextXAlignment = Enum.TextXAlignment.Left,
         }, list)
         mk("UICorner", { CornerRadius = UDim.new(0, 5) }, btn)
@@ -574,7 +638,7 @@ local status = mk("TextLabel", {
     Size = UDim2.new(1, -20, 0, 20),
     Position = UDim2.fromOffset(10, 466),
     BackgroundTransparency = 1,
-    Text = "Idle",
+    Text = "Idle · " .. VERSION,
     Font = Enum.Font.Gotham,
     TextSize = 10,
     TextColor3 = Color3.fromRGB(140, 142, 146),
@@ -613,7 +677,8 @@ buyBtn.MouseButton1Click:Connect(function()
             end
         until not State.running
 
-        status.Text = "Idle"
+        status.Text = "Idle · " .. VERSION
+        refreshList()
     end)
 end)
 
@@ -651,5 +716,12 @@ task.spawn(function()
         moneyLbl.Text = "$" .. tostring(money())
         selLbl.Text = "Selected: " .. (State.item or "none")
         task.wait(0.5)
+    end
+end)
+
+task.spawn(function()
+    while gui.Parent do
+        task.wait(6)
+        if not State.running then refreshList() end
     end
 end)
