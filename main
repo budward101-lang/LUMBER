@@ -1,23 +1,19 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v3.5
+  LT2 · AUTO BUY & HAUL  v3.6
   ------------------------------------------------------------
-  • TP you beside the item, grab it for real, walk it to the
-    counter, drag it over the edge, hold E, answer "yes",
-    then TP it home.
-  • The grab is verified: the item must actually go unanchored
-    before we trust it. Prompt → drag remote → click → any
-    drag-ish remote, in that order.
-  • Network ownership is claimed on the item so our CFrame
-    writes replicate instead of being cosmetic.
-  • Poses are checked back; if the server snaps the item away
-    we re-claim and re-apply instead of pretending it moved.
+  • TP you beside the item, take hold of it with the real mouse
+    drag, walk it to the counter with the drag remote firing
+    every tick, hold the cursor on the countertop, drop it.
+  • Nothing is faked with CFrame during the carry — the server
+    is the one moving the object, so the shopkeeper sees it.
   • You stand tight against the counter, square with the NPC.
+  • Ownership is only claimed for the trip home, after the sale.
   • "Out" only after exact, containment and word passes all miss.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v3.5"
+local VERSION = "v3.6"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -39,7 +35,8 @@ local ItemInfo      = RS:WaitForChild("ClientItemInfo")
 local Notices       = RS:WaitForChild("Notices")
 local SendNotice    = Notices:WaitForChild("SendUserNotice")
 
-local chatEvents  = RS:FindFirstChild("DefaultChatSystemChatEvents")
+local chatEvents  = RS:FindFirstChild("DefaultSystemChatEvents")
+    or RS:FindFirstChild("DefaultChatSystemChatEvents")
 local sayRequest  = chatEvents and chatEvents:FindFirstChild("SayMessageRequest")
 
 local Stores       = workspace:WaitForChild("Stores")
@@ -60,30 +57,25 @@ local working = false
 
 -- // tuning --------------------------------------------------
 local STAND_GAP  = 0.55   -- how far off the counter face we stand
-local CARRY_OUT  = 3.4    -- how far in front the item rides
-local CARRY_DROP = 7      -- distance at which the carry starts easing to the top
-local COUNTER_UP = 3.2    -- height above the counter to release at
-local LOST_DIST  = 8      -- further than this from the hand and we re-claim
-local GRAB_WAIT  = 0.9    -- how long to give each grab method to take
+local DRAG_TICK  = 0.05   -- how often the drag remote is pushed
+local PULL_HOLD  = 14     -- ticks spent holding the cursor on the countertop
+local AIM_AHEAD  = 11     -- how far in front the cursor rides while walking
 
 -- // input ---------------------------------------------------
 local function pressE(hold)
     local dur = hold or 0.45
-
     local ok = pcall(function()
         VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
     end)
     if not ok then pcall(function() keypress(0x45) end) end
-
     task.wait(dur)
-
     local ok2 = pcall(function()
         VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
     end)
     if not ok2 then pcall(function() keyrelease(0x45) end) end
 end
 
-local function fireDrag(host)
+local function dragTick(host)
     pcall(function()
         if Drag.FireServer then
             Drag:FireServer(host)
@@ -101,6 +93,26 @@ local function fireInteract(host, verb)
             Interact:Fire(host, verb)
         end
     end)
+end
+
+local function aimAt(worldPos)
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local vp, onScreen = cam:WorldToViewportPoint(worldPos)
+    if not onScreen then return nil end
+    pcall(function() VIM:SendMousePosition(vp.X, vp.Y) end)
+    pcall(function() VIM:SendMouseMoveEvent(vp.X, vp.Y, game) end)
+    return vp
+end
+
+local function mouseDown(vp)
+    if not vp then return end
+    pcall(function() VIM:SendMouseButtonEvent(vp.X, vp.Y, 0, true, game, 1) end)
+end
+
+local function mouseUp(vp)
+    if not vp then return end
+    pcall(function() VIM:SendMouseButtonEvent(vp.X, vp.Y, 0, false, game, 1) end)
 end
 
 -- // caches --------------------------------------------------
@@ -166,16 +178,7 @@ local function setPose(host, cf)
     end
 end
 
--- // replication ---------------------------------------------
--- the whole point: a client CFrame write is cosmetic until we own
--- the part, so we take ownership before touching it
-local function anchoredOf(host)
-    for _, p in ipairs(partsOf(host)) do
-        if p.Anchored then return true end
-    end
-    return false
-end
-
+-- // ownership (only used once the item is already loose) -----
 local function claim(host)
     for _, p in ipairs(partsOf(host)) do
         pcall(function() p:SetNetworkOwner(player) end)
@@ -188,66 +191,11 @@ local function release(host)
     end
 end
 
-local function waitFree(host, timeout)
-    local deadline = os.clock() + (timeout or GRAB_WAIT)
-    while os.clock() < deadline do
-        if not host.Parent then return false end
-        if not anchoredOf(host) then return true end
-        task.wait(0.05)
+local function anchoredOf(host)
+    for _, p in ipairs(partsOf(host)) do
+        if p.Anchored then return true end
     end
-    return not anchoredOf(host)
-end
-
-local function clickPart(part)
-    local cam = workspace.CurrentCamera
-    if not cam or not part then return end
-
-    local pos, onScreen = cam:WorldToViewportPoint(part.Position)
-    if not onScreen then
-        local r = rootOf()
-        if r then
-            pcall(function()
-                player.Character:PivotTo(CFrame.lookAt(r.Position, part.Position))
-            end)
-            task.wait(0.15)
-        end
-        pos, onScreen = cam:WorldToViewportPoint(part.Position)
-    end
-    if not onScreen then return end
-
-    pcall(function()
-        VIM:SendMousePosition(pos.X, pos.Y)
-        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
-        task.wait(0.08)
-        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
-    end)
-end
-
-local function dragRemotes()
-    local out = {}
-    for _, d in ipairs(Interaction:GetChildren()) do
-        if d:IsA("RemoteEvent") and d ~= Drag then
-            local n = d.Name:lower()
-            if n:find("drag", 1, true) or n:find("grab", 1, true)
-                or n:find("pick", 1, true) or n:find("hold", 1, true) then
-                table.insert(out, d)
-            end
-        end
-    end
-    return out
-end
-
-local function moveItem(host, cf)
-    setPose(host, cf)
-    local p = partOf(host)
-    if not p then return end
-    task.wait(0.1)
-
-    local now = partOf(host)
-    if now and (now.Position - cf.Position).Magnitude > 2 then
-        claim(host)
-        setPose(host, cf)
-    end
+    return false
 end
 
 local NAME_KEYS = {
@@ -365,7 +313,7 @@ local function money()
     return (m and m.Value) or 0
 end
 
-function rootOf()
+local function rootOf()
     local char = player.Character
     return char and char:FindFirstChild("HumanoidRootPart") or nil
 end
@@ -776,81 +724,6 @@ local function itemOnCounter(host, counter)
     return flat.Magnitude < 9 and math.abs(p.Position.Y - counter.Position.Y) < 9
 end
 
--- // grabbing -------------------------------------------------
-local GRAB_WORDS = { "grab", "pick", "hold", "carry", "lift", "drag", "take" }
-
-local function findGrabPrompt(host)
-    local best, bestScore = nil, 0
-    for _, d in ipairs(host:GetDescendants()) do
-        if d:IsA("ProximityPrompt") and d.Enabled then
-            local text = ((d.ActionText or "") .. " " .. (d.ObjectText or "")):lower()
-            local s = 1
-            for _, w in ipairs(GRAB_WORDS) do
-                if text:find(w, 1, true) then
-                    s = 2
-                    break
-                end
-            end
-            if s > bestScore then
-                best, bestScore = d, s
-            end
-        end
-    end
-    return best
-end
-
-local function firePrompt(prompt)
-    if not prompt or not prompt.Parent then return false end
-    if type(fireproximityprompt) == "function" then
-        local ok = pcall(fireproximityprompt, prompt)
-        if ok then return true end
-    end
-    pressE((prompt.HoldDuration or 0) + 0.25)
-    return true
-end
-
--- the real test of a grab is whether the server lets go of the part
-local function grabReal(host)
-    local part = partOf(host)
-    if not part then return false end
-
-    if not anchoredOf(host) then
-        claim(host)
-        return true
-    end
-
-    local prompt = findGrabPrompt(host)
-    if prompt then
-        firePrompt(prompt)
-        if waitFree(host) then
-            claim(host)
-            return true, "prompt"
-        end
-    end
-
-    fireDrag(host)
-    if waitFree(host) then
-        claim(host)
-        return true, "drag"
-    end
-
-    clickPart(part)
-    if waitFree(host) then
-        claim(host)
-        return true, "click"
-    end
-
-    for _, r in ipairs(dragRemotes()) do
-        pcall(function() r:FireServer(host) end)
-    end
-    if waitFree(host) then
-        claim(host)
-        return true, "remote"
-    end
-
-    return false
-end
-
 -- // put the item on the counter ------------------------------
 local function standByItem(part, counter)
     local char = player.Character
@@ -873,12 +746,6 @@ local function standByItem(part, counter)
         char:PivotTo(CFrame.lookAt(spot, Vector3.new(part.Position.X, spot.Y, part.Position.Z)))
     end)
     task.wait(0.15)
-end
-
-local function carryPose()
-    local r = rootOf()
-    if not r then return nil end
-    return r.CFrame * CFrame.new(0, -1.0, -CARRY_OUT)
 end
 
 local function walkTo(goal, timeout)
@@ -929,104 +796,100 @@ local function putOnCounter(host, counter, cashier)
     if not part then return false end
     if host:IsA("Model") then pcall(function() host.PrimaryPart = part end) end
 
-    local start = getPose(host)
-    if not start then return false end
-    local rot = start - start.Position
-
-    local target = CFrame.new(counter.Position + Vector3.new(0, COUNTER_UP, 0)) * rot
+    local startPos = part.Position
     local spot = counterSpot(counter, cashier)
+    local top = counter.Position + Vector3.new(0, counter.Size.Y * 0.5 + 0.15, 0)
 
     standByItem(part, counter)
 
-    -- grab for real; a visual grab is worthless here
-    local ok, method = grabReal(host)
+    -- // take hold with the real mouse drag ------------------
+    local vp = aimAt(part.Position)
+    mouseDown(vp)
+    task.wait(0.12)
+    dragTick(host)
+    task.wait(0.28)
+    dragTick(host)
+    task.wait(0.2)
 
-    if not ok then
-        say("Grab didn't take — moving it anyway.")
-        local hand = carryPose()
-        if hand then setPose(host, hand) end
-        claim(host)
-    end
-
-    -- seat it in hand only if it is still on the floor
-    local seated = partOf(host)
-    if seated and (seated.Position - (rootOf() and rootOf().Position or seated.Position)).Magnitude > 5 then
-        local hand = carryPose()
-        if hand then moveItem(host, hand) end
-    end
-
-    -- // carry it -------------------------------------------
+    -- // walk it, cursor held out ahead of us -----------------
+    -- the server is the one moving the object here; we just feed it
     local carrying = true
-    local tick = 0
-
     task.spawn(function()
         while carrying and host.Parent do
+            dragTick(host)
             local r = rootOf()
-            if not r then break end
-
-            local flat = r.Position - spot.Position
-            flat = Vector3.new(flat.X, 0, flat.Z)
-            local blend = math.clamp(1 - flat.Magnitude / CARRY_DROP, 0, 1)
-            local want = (r.CFrame * CFrame.new(0, -1.0, -CARRY_OUT)):Lerp(target, blend)
-
-            setPose(host, want)
-
-            tick = tick + 1
-            if tick % 5 == 0 then
-                local cur = partOf(host)
-                if cur then
-                    local err = (cur.Position - want.Position).Magnitude
-                    if err > LOST_DIST then
-                        claim(host)
-                        setPose(host, want)
-                    end
+            if r then
+                local cam = workspace.CurrentCamera
+                local visible = false
+                if cam then
+                    local _, v = cam:WorldToViewportPoint(top)
+                    visible = v
+                end
+                if visible then
+                    aimAt(top)
+                else
+                    aimAt(r.Position + r.CFrame.LookVector * AIM_AHEAD + Vector3.new(0, 2, 0))
                 end
             end
-            task.wait(0.06)
+            task.wait(DRAG_TICK)
         end
     end)
 
-    local dist = (spot.Position - start.Position).Magnitude
+    local dist = (spot.Position - startPos).Magnitude
     local walked = walkTo(spot.Position, math.clamp(dist / 9, 3, 14))
     if not walked then hopTo(spot.Position, 12) end
-    task.wait(0.15)
+    task.wait(0.2)
+
+    -- // square up and pull it over the edge -----------------
+    local r = rootOf()
+    if r then
+        pcall(function() player.Character:PivotTo(CFrame.lookAt(r.Position, top)) end)
+    end
+
+    for _ = 1, PULL_HOLD do
+        if not host.Parent then break end
+        local cam = workspace.CurrentCamera
+        if cam then
+            pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, top) end)
+        end
+        dragTick(host)
+        aimAt(top)
+        task.wait(DRAG_TICK)
+    end
 
     carrying = false
-    task.wait(0.1)
-
-    -- finish the last stretch over the edge
-    for i = 1, 10 do
-        if not host.Parent then break end
-        local r = rootOf()
-        if not r then break end
-        local hand = r.CFrame * CFrame.new(0, -1.0, -CARRY_OUT)
-        setPose(host, hand:Lerp(target, 0.15 + i * 0.085))
-        task.wait(0.06)
-    end
-
-    setPose(host, target)
-
-    -- hand the item back so the server settles it onto the counter
-    if method == "prompt" then
-        local prompt = findGrabPrompt(host)
-        if prompt then firePrompt(prompt) end
-    else
-        fireDrag(host)
-    end
     task.wait(0.12)
-    release(host)
-    task.wait(0.5)
 
-    for _ = 1, 8 do
-        if itemOnCounter(host, counter) then break end
-        if not partOf(host) then break end
+    -- // let go ----------------------------------------------
+    local out = aimAt(top)
+    mouseUp(out)
+    task.wait(0.8)
 
-        claim(host)
-        setPose(host, CFrame.new(target.Position + Vector3.new(0, 0.9, 0)) * rot)
-        task.wait(0.15)
-        setPose(host, target)
-        release(host)
-        task.wait(0.25)
+    if itemOnCounter(host, counter) then return true end
+
+    -- // one more honest attempt if it slipped back -----------
+    for _ = 1, 2 do
+        if not host.Parent then break end
+        local p = partOf(host)
+        if not p then break end
+
+        local v2 = aimAt(p.Position)
+        mouseDown(v2)
+        task.wait(0.1)
+        for _ = 1, 6 do
+            dragTick(host)
+            task.wait(DRAG_TICK)
+        end
+        for _ = 1, PULL_HOLD do
+            dragTick(host)
+            aimAt(top)
+            task.wait(DRAG_TICK)
+        end
+        local o2 = aimAt(top)
+        mouseUp(o2)
+        task.wait(0.75)
+
+        if itemOnCounter(host, counter) then return true end
     end
 
     return itemOnCounter(host, counter)
@@ -1207,10 +1070,10 @@ local function buyOne(name)
         return false
     end
 
-    say("Carrying " .. name .. " to the counter...")
+    say("Dragging " .. name .. " to the counter...")
     if not putOnCounter(storeItem, counter, cashier) then
-        say("Couldn't place " .. name .. " on the counter.")
-        notify("Couldn't place the item on the counter.")
+        say("Couldn't get " .. name .. " onto the counter.")
+        notify("Couldn't get the item onto the counter.")
         return false
     end
 
