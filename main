@@ -1,22 +1,23 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v3.4
+  LT2 · AUTO BUY & HAUL  v3.5
   ------------------------------------------------------------
-  • TP you beside the item, grab it properly, walk it to the
+  • TP you beside the item, grab it for real, walk it to the
     counter, drag it over the edge, hold E, answer "yes",
     then TP it home.
-  • Grab uses the item's own proximity prompt when the game has
-    one, and only falls back to the drag remote if it doesn't.
-  • The item is never snapped to your hand unless the grab failed
-    — it rides the game's own hold, so no teleporting.
-  • Falls back to short hops if the humanoid gets snagged.
+  • The grab is verified: the item must actually go unanchored
+    before we trust it. Prompt → drag remote → click → any
+    drag-ish remote, in that order.
+  • Network ownership is claimed on the item so our CFrame
+    writes replicate instead of being cosmetic.
+  • Poses are checked back; if the server snaps the item away
+    we re-claim and re-apply instead of pretending it moved.
   • You stand tight against the counter, square with the NPC.
-  • Index scans every descendant, names from values AND attributes.
   • "Out" only after exact, containment and word passes all miss.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v3.4"
+local VERSION = "v3.5"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -62,8 +63,8 @@ local STAND_GAP  = 0.55   -- how far off the counter face we stand
 local CARRY_OUT  = 3.4    -- how far in front the item rides
 local CARRY_DROP = 7      -- distance at which the carry starts easing to the top
 local COUNTER_UP = 3.2    -- height above the counter to release at
-local HAND_SLACK = 1.5    -- allowed drift before we correct the item by hand
-local LOST_DIST  = 8      -- further than this from the hand and we re-grab
+local LOST_DIST  = 8      -- further than this from the hand and we re-claim
+local GRAB_WAIT  = 0.9    -- how long to give each grab method to take
 
 -- // input ---------------------------------------------------
 local function pressE(hold)
@@ -121,6 +122,21 @@ local function partOf(obj)
     return found
 end
 
+local function partsOf(host)
+    local out = {}
+    if not host then return out end
+    if host:IsA("BasePart") then
+        table.insert(out, host)
+        return out
+    end
+    if host:IsA("Model") then
+        for _, d in ipairs(host:GetDescendants()) do
+            if d:IsA("BasePart") then table.insert(out, d) end
+        end
+    end
+    return out
+end
+
 local function resolve(host)
     local hops = 0
     while host and hops < 5 do
@@ -147,6 +163,90 @@ local function setPose(host, cf)
         pcall(function() host:PivotTo(cf) end)
     else
         pcall(function() host.CFrame = cf end)
+    end
+end
+
+-- // replication ---------------------------------------------
+-- the whole point: a client CFrame write is cosmetic until we own
+-- the part, so we take ownership before touching it
+local function anchoredOf(host)
+    for _, p in ipairs(partsOf(host)) do
+        if p.Anchored then return true end
+    end
+    return false
+end
+
+local function claim(host)
+    for _, p in ipairs(partsOf(host)) do
+        pcall(function() p:SetNetworkOwner(player) end)
+    end
+end
+
+local function release(host)
+    for _, p in ipairs(partsOf(host)) do
+        pcall(function() p:SetNetworkOwnershipAuto() end)
+    end
+end
+
+local function waitFree(host, timeout)
+    local deadline = os.clock() + (timeout or GRAB_WAIT)
+    while os.clock() < deadline do
+        if not host.Parent then return false end
+        if not anchoredOf(host) then return true end
+        task.wait(0.05)
+    end
+    return not anchoredOf(host)
+end
+
+local function clickPart(part)
+    local cam = workspace.CurrentCamera
+    if not cam or not part then return end
+
+    local pos, onScreen = cam:WorldToViewportPoint(part.Position)
+    if not onScreen then
+        local r = rootOf()
+        if r then
+            pcall(function()
+                player.Character:PivotTo(CFrame.lookAt(r.Position, part.Position))
+            end)
+            task.wait(0.15)
+        end
+        pos, onScreen = cam:WorldToViewportPoint(part.Position)
+    end
+    if not onScreen then return end
+
+    pcall(function()
+        VIM:SendMousePosition(pos.X, pos.Y)
+        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+        task.wait(0.08)
+        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+    end)
+end
+
+local function dragRemotes()
+    local out = {}
+    for _, d in ipairs(Interaction:GetChildren()) do
+        if d:IsA("RemoteEvent") and d ~= Drag then
+            local n = d.Name:lower()
+            if n:find("drag", 1, true) or n:find("grab", 1, true)
+                or n:find("pick", 1, true) or n:find("hold", 1, true) then
+                table.insert(out, d)
+            end
+        end
+    end
+    return out
+end
+
+local function moveItem(host, cf)
+    setPose(host, cf)
+    local p = partOf(host)
+    if not p then return end
+    task.wait(0.1)
+
+    local now = partOf(host)
+    if now and (now.Position - cf.Position).Magnitude > 2 then
+        claim(host)
+        setPose(host, cf)
     end
 end
 
@@ -265,7 +365,7 @@ local function money()
     return (m and m.Value) or 0
 end
 
-local function rootOf()
+function rootOf()
     local char = player.Character
     return char and char:FindFirstChild("HumanoidRootPart") or nil
 end
@@ -593,7 +693,6 @@ local function counterSpot(counter, cashier)
 
     local npc = cashier and partOf(cashier)
 
-    -- slide along the counter until we are square with the shopkeeper
     local lateral = Vector3.new()
     if npc then
         local toNpc = npc.Position - counter.Position
@@ -605,10 +704,8 @@ local function counterSpot(counter, cashier)
         end
     end
 
-    -- stand right up against the counter face
     local spot = counter.Position + lateral + dir * (half + STAND_GAP)
 
-    -- if the shopkeeper is stuck way down the counter, work the near end instead
     if npc and (spot - npc.Position).Magnitude > 7 and lateral.Magnitude > 0.05 then
         local endSpot = counter.Position
             + lateral.Unit * (halfSide + STAND_GAP)
@@ -664,7 +761,6 @@ local function standAtCounter(counter, cashier)
             end
         end
 
-        -- only nudge back a little, keep it tight
         goal = counterSpot(counter, cashier) + dir * (attempt * 0.35)
         task.wait(0.1)
     end
@@ -711,6 +807,48 @@ local function firePrompt(prompt)
     end
     pressE((prompt.HoldDuration or 0) + 0.25)
     return true
+end
+
+-- the real test of a grab is whether the server lets go of the part
+local function grabReal(host)
+    local part = partOf(host)
+    if not part then return false end
+
+    if not anchoredOf(host) then
+        claim(host)
+        return true
+    end
+
+    local prompt = findGrabPrompt(host)
+    if prompt then
+        firePrompt(prompt)
+        if waitFree(host) then
+            claim(host)
+            return true, "prompt"
+        end
+    end
+
+    fireDrag(host)
+    if waitFree(host) then
+        claim(host)
+        return true, "drag"
+    end
+
+    clickPart(part)
+    if waitFree(host) then
+        claim(host)
+        return true, "click"
+    end
+
+    for _, r in ipairs(dragRemotes()) do
+        pcall(function() r:FireServer(host) end)
+    end
+    if waitFree(host) then
+        claim(host)
+        return true, "remote"
+    end
+
+    return false
 end
 
 -- // put the item on the counter ------------------------------
@@ -800,36 +938,27 @@ local function putOnCounter(host, counter, cashier)
 
     standByItem(part, counter)
 
-    -- // grab it the way the game expects -------------------
-    -- use the item's own prompt if it has one, so the game holds it for us
-    local prompt = findGrabPrompt(host)
-    local method = prompt and "prompt" or "drag"
-    local startY = part.Position.Y
+    -- grab for real; a visual grab is worthless here
+    local ok, method = grabReal(host)
 
-    if prompt then
-        firePrompt(prompt)
-    else
-        fireDrag(host)
-    end
-    task.wait(0.45)
-
-    local after = partOf(host)
-    local lifted = after and (after.Position.Y > startY + 1)
-
-    if not lifted then
-        -- the prompt didn't take, use the drag remote and seat it in hand once
-        method = "drag"
-        fireDrag(host)
-        task.wait(0.25)
+    if not ok then
+        say("Grab didn't take — moving it anyway.")
         local hand = carryPose()
         if hand then setPose(host, hand) end
-        task.wait(0.2)
+        claim(host)
+    end
+
+    -- seat it in hand only if it is still on the floor
+    local seated = partOf(host)
+    if seated and (seated.Position - (rootOf() and rootOf().Position or seated.Position)).Magnitude > 5 then
+        local hand = carryPose()
+        if hand then moveItem(host, hand) end
     end
 
     -- // carry it -------------------------------------------
-    -- the item is already riding the hand, so only correct it when it
-    -- drifts or when we start easing it up toward the countertop
     local carrying = true
+    local tick = 0
+
     task.spawn(function()
         while carrying and host.Parent do
             local r = rootOf()
@@ -840,13 +969,17 @@ local function putOnCounter(host, counter, cashier)
             local blend = math.clamp(1 - flat.Magnitude / CARRY_DROP, 0, 1)
             local want = (r.CFrame * CFrame.new(0, -1.0, -CARRY_OUT)):Lerp(target, blend)
 
-            local cur = partOf(host)
-            if cur then
-                local err = (cur.Position - want.Position).Magnitude
-                if err > LOST_DIST then
-                    fireDrag(host)
-                elseif blend > 0.02 or err > HAND_SLACK then
-                    setPose(host, want)
+            setPose(host, want)
+
+            tick = tick + 1
+            if tick % 5 == 0 then
+                local cur = partOf(host)
+                if cur then
+                    local err = (cur.Position - want.Position).Magnitude
+                    if err > LOST_DIST then
+                        claim(host)
+                        setPose(host, want)
+                    end
                 end
             end
             task.wait(0.06)
@@ -861,7 +994,7 @@ local function putOnCounter(host, counter, cashier)
     carrying = false
     task.wait(0.1)
 
-    -- finish the last stretch over the edge while still holding it
+    -- finish the last stretch over the edge
     for i = 1, 10 do
         if not host.Parent then break end
         local r = rootOf()
@@ -871,25 +1004,29 @@ local function putOnCounter(host, counter, cashier)
         task.wait(0.06)
     end
 
-    -- let go the same way we picked it up
-    local released = false
+    setPose(host, target)
+
+    -- hand the item back so the server settles it onto the counter
     if method == "prompt" then
-        released = firePrompt(prompt)
-    end
-    if not released then
+        local prompt = findGrabPrompt(host)
+        if prompt then firePrompt(prompt) end
+    else
         fireDrag(host)
     end
-    task.wait(0.45)
+    task.wait(0.12)
+    release(host)
+    task.wait(0.5)
 
     for _ = 1, 8 do
         if itemOnCounter(host, counter) then break end
         if not partOf(host) then break end
 
-        local lift = CFrame.new(target.Position + Vector3.new(0, 0.9, 0)) * rot
-        setPose(host, lift)
+        claim(host)
+        setPose(host, CFrame.new(target.Position + Vector3.new(0, 0.9, 0)) * rot)
         task.wait(0.15)
         setPose(host, target)
-        task.wait(0.2)
+        release(host)
+        task.wait(0.25)
     end
 
     return itemOnCounter(host, counter)
@@ -908,11 +1045,13 @@ local function snapHome(host)
     local target = plotCF()
     if not target then return end
 
+    claim(host)
     for _ = 1, 4 do
         if not host.Parent then break end
         setPose(host, target)
         task.wait(0.08)
     end
+    release(host)
 
     local plot = getPlot()
     if plot then
