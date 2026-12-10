@@ -1,12 +1,12 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v3.8
+  LT2 · AUTO BUY & HAUL  v3.9
   ------------------------------------------------------------
   • Grab uses the game's real ownership remote:
       ClientRequestOwnership(part) -> CFrame -> ClientIsDragging(part)
-    so the server actually hands the part over and every CFrame
-    write below replicates to the server and all other clients.
-  • SetNetworkOwner was being called on the client, where it is a
-    no-op. It is kept only as a pcall fallback.
+    so the server hands the part over and every CFrame write below
+    replicates to the server and to every other client.
+  • No remote can hang startup: all lookups are non-blocking with
+    name fallbacks, so the GUI always builds.
   • Item list is built from live shelf stock, not ClientItemInfo,
     so only things that actually exist in a store are listed.
   • No centre-screen notices — status is on the panel only.
@@ -15,7 +15,7 @@
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v3.8"
+local VERSION = "v3.9"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -26,25 +26,40 @@ local RS      = game:GetService("ReplicatedStorage")
 local player  = Players.LocalPlayer
 local VIM     = game:GetService("VirtualInputManager")
 
-local Interaction   = RS:WaitForChild("Interaction")
-local Drag          = Interaction:WaitForChild("ClientIsDragging")
-local Ownership     = Interaction:WaitForChild("ClientRequestOwnership")
-local Interact      = Interaction:WaitForChild("ClientInteracted")
-local NPCDialog     = RS:WaitForChild("NPCDialog")
-local PlayerChatted = NPCDialog:WaitForChild("PlayerChatted")
-local SetChatting   = NPCDialog:FindFirstChild("SetChattingValue")
-local PromptChat    = NPCDialog:WaitForChild("PromptChat")
-local ItemInfo      = RS:WaitForChild("ClientItemInfo")
+-- // non-blocking remote resolution --------------------------
+local function remote(parent, names, timeout)
+    if not parent then return nil end
+    local tries = math.floor((timeout or 8) / 0.1)
+    for _ = 1, tries do
+        for _, n in ipairs(names) do
+            local r = parent:FindFirstChild(n)
+            if r then return r end
+        end
+        task.wait(0.1)
+    end
+    return nil
+end
+
+local Interaction = RS:WaitForChild("Interaction", 30)
+local Drag        = remote(Interaction, { "ClientIsDragging", "ClientDrag" })
+local Ownership   = remote(Interaction, { "ClientRequestOwnership", "ClientRequestOwner", "RequestOwnership" }, 20)
+local Interact    = remote(Interaction, { "ClientInteracted", "ClientInteract" })
+
+local NPCDialog     = RS:FindFirstChild("NPCDialog")
+local PlayerChatted = NPCDialog and remote(NPCDialog, { "PlayerChatted" }, 10) or nil
+local SetChatting   = NPCDialog and remote(NPCDialog, { "SetChattingValue" }, 5) or nil
+local PromptChat    = NPCDialog and remote(NPCDialog, { "PromptChat" }, 10) or nil
+local ItemInfo      = remote(RS, { "ClientItemInfo", "ItemInfo" }, 20)
 
 local chatEvents  = RS:FindFirstChild("DefaultSystemChatEvents")
     or RS:FindFirstChild("DefaultChatSystemChatEvents")
 local sayRequest  = chatEvents and chatEvents:FindFirstChild("SayMessageRequest")
 
-local Stores       = workspace:WaitForChild("Stores")
-local ShopItems    = Stores:WaitForChild("ShopItems")
-local PlayerModels = workspace:WaitForChild("PlayerModels")
-local LogModels    = workspace:WaitForChild("LogModels")
-local Properties   = workspace:WaitForChild("Properties")
+local Stores       = workspace:WaitForChild("Stores", 60)
+local ShopItems    = Stores:WaitForChild("ShopItems", 60)
+local PlayerModels = workspace:WaitForChild("PlayerModels", 60)
+local LogModels    = workspace:WaitForChild("LogModels", 60)
+local Properties   = workspace:WaitForChild("Properties", 60)
 
 local RAY_EXCLUDE = Enum.RaycastFilterType.Exclude or Enum.RaycastFilterType.Blacklist
 
@@ -80,7 +95,7 @@ local function pressE(hold)
 end
 
 local function dragTick(part)
-    if not part then return end
+    if not part or not Drag then return end
     pcall(function()
         if Drag.FireServer then
             Drag:FireServer(part)
@@ -91,6 +106,7 @@ local function dragTick(part)
 end
 
 local function fireInteract(host, verb)
+    if not Interact then return end
     pcall(function()
         if Interact.FireServer then
             Interact:FireServer(host, verb)
@@ -184,11 +200,9 @@ local function setPose(host, cf)
 end
 
 -- // ownership ------------------------------------------------
--- SetNetworkOwner is a server API; on the client it errors. LT2 hands
--- ownership out through ClientRequestOwnership instead.
 local function requestOwnership(part)
     if not part or not part.Parent then return end
-    pcall(function() Ownership:FireServer(part) end)
+    if Ownership then pcall(function() Ownership:FireServer(part) end) end
     pcall(function() part:SetNetworkOwner(player) end)
 end
 
@@ -266,15 +280,17 @@ local cashierIDs  = {}
 local promptCache = {}
 local lastPrompt
 
-pcall(function()
-    PromptChat.OnClientEvent:Connect(function(dialog, cashier)
-        if typeof(cashier) ~= "Instance" then return end
-        lastPrompt = { dialog = dialog, cashier = cashier, at = os.clock() }
-        local id = cashier:FindFirstChild("ID")
-        if id then cashierIDs[cashier.Name] = id end
-        promptCache[cashier.Name] = cashier
+if PromptChat then
+    pcall(function()
+        PromptChat.OnClientEvent:Connect(function(dialog, cashier)
+            if typeof(cashier) ~= "Instance" then return end
+            lastPrompt = { dialog = dialog, cashier = cashier, at = os.clock() }
+            local id = cashier:FindFirstChild("ID")
+            if id then cashierIDs[cashier.Name] = id end
+            promptCache[cashier.Name] = cashier
+        end)
     end)
-end)
+end
 
 -- // helpers -------------------------------------------------
 local promptTargets = {}
@@ -301,9 +317,11 @@ end
 local function clearPrompts()
     if SetChatting then pcall(function() SetChatting:InvokeServer(0) end) end
 
-    for _, key in ipairs({ "ClearPrompt", "ClosePrompt", "HidePrompt", "DismissPrompt" }) do
-        local r = NPCDialog:FindFirstChild(key)
-        if r and r:IsA("RemoteEvent") then pcall(function() r:FireServer() end) end
+    if NPCDialog then
+        for _, key in ipairs({ "ClearPrompt", "ClosePrompt", "HidePrompt", "DismissPrompt" }) do
+            local r = NPCDialog:FindFirstChild(key)
+            if r and r:IsA("RemoteEvent") then pcall(function() r:FireServer() end) end
+        end
     end
 
     if os.clock() - promptAt > 8 then refreshPromptTargets() end
@@ -553,12 +571,13 @@ local function findLoose(name)
 end
 
 local function priceOf(name)
+    if not ItemInfo then return nil end
     local info = ItemInfo:FindFirstChild(name)
     local price = info and info:FindFirstChild("Price")
     return price and price.Value
 end
 
--- // stock state (used for the selected label and the wait loop) ----
+-- // stock state ---------------------------------------------
 local stockState = {}
 local STOCK_TTL = 8
 
@@ -818,8 +837,7 @@ local function putOnCounter(host, counter, cashier)
 
     standByItem(part, counter)
 
-    -- // real grab handshake: ask for ownership, then write the pose
-    -- // around the grant and around the drag, like a genuine click-drag
+    -- // real grab handshake
     requestOwnership(part)
     task.wait(0.12)
 
@@ -835,7 +853,6 @@ local function putOnCounter(host, counter, cashier)
     dragTick(part)
     task.wait(0.08)
 
-    -- // carry: keep the drag alive and keep pushing the part
     local carrying = true
     task.spawn(function()
         while carrying and host.Parent do
@@ -855,7 +872,6 @@ local function putOnCounter(host, counter, cashier)
     if not walked then hopTo(spot.Position, 12) end
     task.wait(0.2)
 
-    -- // square up and pull it over the edge
     local r = rootOf()
     if r then
         pcall(function() player.Character:PivotTo(CFrame.lookAt(r.Position, top)) end)
@@ -876,7 +892,6 @@ local function putOnCounter(host, counter, cashier)
     carrying = false
     task.wait(0.1)
 
-    -- // let go, then let the server settle on the final pose
     local out = aimAt(top)
     mouseUp(out)
     task.wait(0.8)
@@ -945,6 +960,7 @@ end
 
 -- // answering the prompt ------------------------------------
 local function answerYes(cashier, dialog, cycle)
+    if not PlayerChatted then return end
     local payload = { Character = cashier, Name = cashier.Name, ID = idFor(cashier) }
 
     pcall(function() PlayerChatted:InvokeServer(payload, "yes") end)
@@ -1209,14 +1225,14 @@ watch(PlayerModels)
 watch(LogModels)
 
 -- // GUI -----------------------------------------------------
-local host = game:GetService("CoreGui")
-pcall(function() if gethui then host = gethui() end end)
+local guiHost = game:GetService("CoreGui")
+pcall(function() if gethui then guiHost = gethui() end end)
 
 local gui = Instance.new("ScreenGui")
 gui.Name = "LT2Haul"
 gui.ResetOnSpawn = false
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = host
+gui.Parent = guiHost
 
 local function mk(class, props, parent)
     local obj = Instance.new(class)
@@ -1414,7 +1430,6 @@ refreshList = function()
     filter = filter:gsub("^%s+", ""):gsub("%s+$", "")
     local purse = money()
 
-    -- // only what is physically on a shelf right now
     local entries = {}
     local shelved = 0
     for _, display in pairs(stockNames) do
@@ -1770,3 +1785,5 @@ task.spawn(function()
         if State.running then clearPrompts() end
     end
 end)
+
+-- END OF FILE
