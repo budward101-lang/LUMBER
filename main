@@ -1,22 +1,24 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v5.0
+  LT2 · AUTO BUY & HAUL  v6.0
   ------------------------------------------------------------
-  • No walking, no mouse, no drag loop. The item is teleported
-    with the game's own move mechanic:
-        ClientRequestOwnership(part)  -> server hands it over
-        ClientIsDragging(part)        -> server marks it moved
-        part.CFrame = counter top     -> replicates upstream
-  • The sale is confirmed through the NPC dialog remote with
-    "ConfirmPurchase" against the cashier's own Dialog object,
-    which is the same call the shopkeeper UI makes.
-  • Then the item is teleported to your plot the same way.
-  • Item list comes from live shelf stock.
-  • No centre-screen notices. Status is on the panel only.
-  • BUY doubles as STOP while running.
+  v6.0 changes
+  • ClientIsDragging now carries the boolean. The part is only
+    written once the server has actually unanchored it and handed
+    ownership over — that is what makes the move replicate.
+  • Ownership is polled, not guessed. Blind task.wait() is gone.
+  • Writes are held on RenderStepped, so they land after the
+    game's own drag handler each frame instead of losing to it.
+  • Drag is released (re-anchors server-side) before ownership is
+    handed back.
+  • Haul home is staged in hops so the server's carry range never
+    gets exceeded mid-flight.
+  • say() and partsOf() forward-reference bugs fixed.
+  • Live anchored/owner readout on the panel.
+  ------------------------------------------------------------
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v5.0"
+local VERSION = "v6.0"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -26,6 +28,7 @@ print("[LT2Haul] booting " .. VERSION)
 
 local Players = game:GetService("Players")
 local RS      = game:GetService("ReplicatedStorage")
+local RunSvc  = game:GetService("RunService")
 local player  = Players.LocalPlayer
 
 -- // remotes -------------------------------------------------
@@ -77,43 +80,16 @@ local queue = {}
 local working = false
 
 local STAND_GAP = 0.55
+local HOP_DIST  = 110
+local HOLD_FRAME = 0.07
 
--- // remote firing ------------------------------------------
-local function dragTick(part)
-    if not part or not Drag then return end
-    pcall(function()
-        if Drag.FireServer then
-            Drag:FireServer(part)
-        elseif Drag.Fire then
-            Drag:Fire(part)
-        end
-    end)
+-- // status ---------------------------------------------------
+local status
+local function say(text)
+    if status then status.Text = text end
 end
 
-local function requestOwnership(part)
-    if not part or not part.Parent then return end
-    if Ownership then pcall(function() Ownership:FireServer(part) end) end
-    pcall(function() part:SetNetworkOwner(player) end)
-end
-
-local function release(host)
-    for _, p in ipairs(partsOf(host)) do
-        pcall(function() p:SetNetworkOwnershipAuto() end)
-    end
-end
-
-local function fireInteract(host, verb)
-    if not Interact then return end
-    pcall(function()
-        if Interact.FireServer then
-            Interact:FireServer(host, verb)
-        elseif Interact.Fire then
-            Interact:Fire(host, verb)
-        end
-    end)
-end
-
--- // caches --------------------------------------------------
+-- // caches and parts ---------------------------------------
 local partCache = setmetatable({}, { __mode = "k" })
 local nameCache = setmetatable({}, { __mode = "k" })
 
@@ -176,29 +152,63 @@ local function setPose(host, cf)
     end
 end
 
--- // THE teleport: ownership, drag mark, CFrame, repeat -------
--- Repeating the write is what makes the server accept it: the
--- first one usually lands before ownership has transferred.
-local function forcePose(host, cf, times)
-    host = resolve(host)
-    if not host or not cf then return false end
-    local part = partOf(host)
-    if not part then return false end
-
-    requestOwnership(part)
-    task.wait(0.08)
-
-    for _ = 1, (times or 4) do
-        if not host.Parent then return false end
-        dragTick(part)
-        setPose(host, cf)
-        pcall(function() part.CFrame = cf end)
-        task.wait(0.07)
+-- // drag primitives -----------------------------------------
+-- The second argument is what unanchors the part server side.
+-- Without it the part stays anchored and every CFrame write is
+-- local-only, which is exactly the "it's just visual" bug.
+local function dragOn(part)
+    if not part or not Drag then return end
+    pcall(function() Drag:FireServer(part, true) end)
+    if part.Anchored then
+        pcall(function() part.Anchored = false end)
     end
+end
 
-    dragTick(part)
-    task.wait(0.1)
-    return true
+local function dragOff(part)
+    if not part or not Drag then return end
+    pcall(function() Drag:FireServer(part, false) end)
+end
+
+local function requestOwnership(part)
+    if not part or not part.Parent then return end
+    if Ownership then pcall(function() Ownership:FireServer(part) end) end
+    pcall(function() part:SetNetworkOwner(player) end)
+end
+
+local function owned(part)
+    if not part then return false end
+    local ok, owner = pcall(function() return part:GetNetworkOwner() end)
+    return ok and owner == player
+end
+
+local function waitOwned(part, timeout)
+    if not part then return false end
+    local t0 = os.clock()
+    while os.clock() - t0 < (timeout or 1.5) do
+        if owned(part) and not part.Anchored then return true end
+        requestOwnership(part)
+        task.wait(0.05)
+    end
+    return owned(part) and not part.Anchored
+end
+
+local function release(host)
+    if not host then return end
+    for _, p in ipairs(partsOf(host)) do
+        dragOff(p)
+        pcall(function() p:SetNetworkOwnershipAuto() end)
+    end
+end
+
+local function fireInteract(host, verb)
+    if not Interact then return end
+    pcall(function()
+        if Interact.FireServer then
+            Interact:FireServer(host, verb)
+        elseif Interact.Fire then
+            Interact:Fire(host, verb)
+        end
+    end)
 end
 
 -- // names ----------------------------------------------------
@@ -628,44 +638,134 @@ local function itemOnCounter(host, counter)
     return flat.Magnitude < 10 and math.abs(p.Position.Y - counter.Position.Y) < 10
 end
 
+-- // THE teleport ---------------------------------------------
+-- Gate on real state, then hold the write every frame. The game's
+-- own drag handler runs on RenderStepped too, but it connected
+-- before us, so our write lands last and wins the frame.
+local function forcePose(host, cf, times)
+    host = resolve(host)
+    if not host or not cf then return false end
+    local part = partOf(host)
+    if not part then return false end
+
+    if not waitOwned(part, 1.2) then
+        warn("[LT2Haul] no ownership on " .. tostring(host.Name))
+        return false
+    end
+
+    dragOn(part)
+
+    local conn
+    conn = RunSvc.RenderStepped:Connect(function()
+        if not host.Parent or not part.Parent then
+            conn:Disconnect()
+            return
+        end
+        setPose(host, cf)
+        part.CFrame = cf
+    end)
+
+    task.wait((times or 4) * HOLD_FRAME)
+    conn:Disconnect()
+
+    if not host.Parent then return false end
+    setPose(host, cf)
+    part.CFrame = cf
+    return true
+end
+
 -- // teleport onto the counter --------------------------------
 local function toCounter(host, counter, cashier)
     local part = partOf(host)
     if not part then return false end
 
+    -- stand beside the item first: the server checks carry range
+    -- when the drag starts
+    local away = counter.Position - part.Position
+    away = Vector3.new(away.X, 0, away.Z)
+    if away.Magnitude < 0.1 then away = Vector3.new(0, 0, 1) end
+    local approach = part.Position + away.Unit * 6
+    tp(CFrame.lookAt(
+        Vector3.new(approach.X, part.Position.Y + 3, approach.Z),
+        Vector3.new(part.Position.X, part.Position.Y, part.Position.Z)
+    ))
+    task.wait(0.2)
+
+    if not waitOwned(part, 2) then
+        say("Couldn't take ownership of " .. tostring(host.Name) .. ".")
+        return false
+    end
+
+    dragOn(part)
+    task.wait(0.1)
+
     local top = counter.Position + Vector3.new(0, counter.Size.Y * 0.5 + 0.8, 0)
     local keep = part.CFrame - part.CFrame.Position
+    local dest = CFrame.new(top) * keep
 
-    forcePose(host, CFrame.new(top) * keep, 5)
-    task.wait(0.25)
+    forcePose(host, dest, 6)
+    task.wait(0.2)
 
     if itemOnCounter(host, counter) then
         standAtCounter(counter, cashier)
         return true
     end
 
-    -- one retry with a fresh ownership request
-    forcePose(host, CFrame.new(top) * keep, 5)
-    task.wait(0.3)
+    forcePose(host, dest, 6)
+    task.wait(0.25)
     standAtCounter(counter, cashier)
     return itemOnCounter(host, counter)
 end
 
--- // teleport home --------------------------------------------
+-- // teleport home, in hops -----------------------------------
+-- One long jump blows past the carry range and the server drops
+-- the item, so walk it home in staged steps with ownership
+-- re-checked at every hop.
 local function snapHome(host)
     host = resolve(host)
-    if not host then return end
+    if not host then return false end
 
     local target = plotCF()
-    if not target then return end
+    if not target then return false end
 
-    forcePose(host, target, 4)
+    local part = partOf(host)
+    if not part then return false end
+
+    local startPos = part.Position
+    local endPos = target.Position
+    local rot = target - target.Position
+
+    local dist = (endPos - startPos).Magnitude
+    local steps = math.clamp(math.ceil(dist / HOP_DIST), 1, 10)
+
+    dragOn(part)
+
+    for i = 1, steps do
+        if not host.Parent or not part.Parent then break end
+
+        local p = startPos:Lerp(endPos, i / steps)
+        tp(CFrame.new(p + Vector3.new(0, 4, 0)))
+        task.wait(0.1)
+
+        waitOwned(part, 1)
+        forcePose(host, CFrame.new(p) * rot, 3)
+        task.wait(0.1)
+    end
+
+    if host.Parent then
+        forcePose(host, target, 4)
+        task.wait(0.1)
+        dragOff(part)
+        task.wait(0.05)
+    end
+
     release(host)
 
     local plot = getPlot()
     if plot then
         tp(CFrame.new(plot.OriginSquare.Position + Vector3.new(0, 6, 0)))
     end
+    return true
 end
 
 -- // the sale -------------------------------------------------
@@ -739,11 +839,6 @@ local function buyAtCounter(cashier, counter)
 end
 
 -- // core ----------------------------------------------------
-local status
-local function say(text)
-    if status then status.Text = text end
-end
-
 local function buyOne(name)
     if not getPlot() then
         say("No plot owned.")
@@ -801,9 +896,10 @@ local function buyOne(name)
         return false
     end
 
-    say("Teleporting " .. name .. " to the counter...")
+    say("Moving " .. name .. " to the counter...")
     if not toCounter(storeItem, counter, cashier) then
         say("Couldn't place " .. name .. " on the counter.")
+        release(storeItem)
         return false
     end
 
@@ -811,13 +907,13 @@ local function buyOne(name)
     local bought = buyAtCounter(cashier, counter)
 
     if not bought then
-        say("Sale didn't confirm — sending it home anyway.")
-        snapHome(storeItem)
+        say("Sale didn't confirm — hauling it home anyway.")
+        if storeItem.Parent then snapHome(storeItem) end
         return true
     end
 
     task.wait(0.2)
-    say("Sending " .. name .. " home...")
+    say("Hauling " .. name .. " home...")
     snapHome(bought)
 
     if State.unbox then
@@ -848,7 +944,7 @@ local function grabSelected()
         return
     end
 
-    say("Sending " .. State.item .. " home...")
+    say("Hauling " .. State.item .. " home...")
     enqueue(function() snapHome(obj) end)
 end
 
@@ -884,7 +980,7 @@ local function grabLoose()
         return
     end
 
-    say(("Sending %d loose item(s) home..."):format(#targets))
+    say(("Hauling %d loose item(s) home..."):format(#targets))
 
     for _, model in ipairs(targets) do
         enqueue(function() snapHome(model) end)
@@ -1461,6 +1557,13 @@ task.spawn(function()
             stockOf(State.item)
             local c = stockState[norm(State.item)]
             if c and not c.found then sel = sel .. "  (not on shelves)" end
+
+            local h = stockIndex.exact[norm(State.item)]
+            local p = h and h.Parent and partOf(h)
+            if p then
+                sel = sel .. ("  [anch=%s own=%s]")
+                    :format(tostring(p.Anchored), tostring(owned(p)))
+            end
         end
         selLbl.Text = "Selected: " .. sel
 
