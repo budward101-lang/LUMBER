@@ -1,23 +1,21 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v3.7
+  LT2 · AUTO BUY & HAUL  v3.8
   ------------------------------------------------------------
-  • TP you beside the item, take hold of it with the real mouse
-    drag, walk it to the counter with the drag remote firing
-    every tick, hold the cursor on the countertop, drop it.
-  • Network ownership is taken BEFORE the carry and released only
-    after the drop settles, so every pose change replicates up to
-    the server and out to every other client — the item really
-    moves for everyone, not just on your screen.
-  • The drag remote still fires every tick so the game's own drag
-    state and the shopkeeper's proximity check stay honest.
+  • Grab uses the game's real ownership remote:
+      ClientRequestOwnership(part) -> CFrame -> ClientIsDragging(part)
+    so the server actually hands the part over and every CFrame
+    write below replicates to the server and all other clients.
+  • SetNetworkOwner was being called on the client, where it is a
+    no-op. It is kept only as a pcall fallback.
+  • Item list is built from live shelf stock, not ClientItemInfo,
+    so only things that actually exist in a store are listed.
+  • No centre-screen notices — status is on the panel only.
   • You stand tight against the counter, square with the NPC.
-  • Ownership is only handed back once the sale is done.
-  • "Out" only after exact, containment and word passes all miss.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v3.7"
+local VERSION = "v3.8"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -30,14 +28,13 @@ local VIM     = game:GetService("VirtualInputManager")
 
 local Interaction   = RS:WaitForChild("Interaction")
 local Drag          = Interaction:WaitForChild("ClientIsDragging")
+local Ownership     = Interaction:WaitForChild("ClientRequestOwnership")
 local Interact      = Interaction:WaitForChild("ClientInteracted")
 local NPCDialog     = RS:WaitForChild("NPCDialog")
 local PlayerChatted = NPCDialog:WaitForChild("PlayerChatted")
 local SetChatting   = NPCDialog:FindFirstChild("SetChattingValue")
 local PromptChat    = NPCDialog:WaitForChild("PromptChat")
 local ItemInfo      = RS:WaitForChild("ClientItemInfo")
-local Notices       = RS:WaitForChild("Notices")
-local SendNotice    = Notices:WaitForChild("SendUserNotice")
 
 local chatEvents  = RS:FindFirstChild("DefaultSystemChatEvents")
     or RS:FindFirstChild("DefaultChatSystemChatEvents")
@@ -55,19 +52,18 @@ local State = {
     item = nil, unbox = true, affordable = true,
     loopBuy = false, autoHaul = false, running = false, slot = 0,
 }
-local busy  = {}
 local queue = {}
 local working = false
 
 -- // tuning --------------------------------------------------
-local STAND_GAP  = 0.55   -- how far off the counter face we stand
-local DRAG_TICK  = 0.05   -- how often the drag remote is pushed
-local PULL_HOLD  = 14     -- ticks spent holding the cursor on the countertop
-local AIM_AHEAD  = 11     -- how far in front the cursor rides while walking
+local STAND_GAP  = 0.55
+local DRAG_TICK  = 0.05
+local PULL_HOLD  = 14
+local AIM_AHEAD  = 11
 
-local CARRY_AHEAD = 2.7   -- how far in front the item floats while carried
-local CARRY_DROP  = 1.6   -- how far below the root the item hangs
-local CARRY_LERP  = 0.55  -- per-tick pull toward the carry point
+local CARRY_AHEAD = 2.7
+local CARRY_DROP  = 1.6
+local CARRY_LERP  = 0.6
 
 -- // input ---------------------------------------------------
 local function pressE(hold)
@@ -83,12 +79,13 @@ local function pressE(hold)
     if not ok2 then pcall(function() keyrelease(0x45) end) end
 end
 
-local function dragTick(host)
+local function dragTick(part)
+    if not part then return end
     pcall(function()
         if Drag.FireServer then
-            Drag:FireServer(host)
+            Drag:FireServer(part)
         elseif Drag.Fire then
-            Drag:Fire(host)
+            Drag:Fire(part)
         end
     end)
 end
@@ -186,20 +183,18 @@ local function setPose(host, cf)
     end
 end
 
--- // per-tick pose pin: this is the write that the server uploads
--- // because we hold network ownership for the duration of the carry
-local function pinHost(host, goal, lerp)
-    if not host or not host.Parent or not goal then return end
-    local pose = getPose(host)
-    if not pose then return end
-    local target = CFrame.new(goal) * (pose - pose.Position)
-    setPose(host, pose:Lerp(target, lerp or CARRY_LERP))
+-- // ownership ------------------------------------------------
+-- SetNetworkOwner is a server API; on the client it errors. LT2 hands
+-- ownership out through ClientRequestOwnership instead.
+local function requestOwnership(part)
+    if not part or not part.Parent then return end
+    pcall(function() Ownership:FireServer(part) end)
+    pcall(function() part:SetNetworkOwner(player) end)
 end
 
--- // ownership ------------------------------------------------
 local function claim(host)
     for _, p in ipairs(partsOf(host)) do
-        pcall(function() p:SetNetworkOwner(player) end)
+        requestOwnership(p)
     end
 end
 
@@ -209,11 +204,13 @@ local function release(host)
     end
 end
 
-local function anchoredOf(host)
-    for _, p in ipairs(partsOf(host)) do
-        if p.Anchored then return true end
-    end
-    return false
+-- // pose push: only replicates once the server has granted the part
+local function push(part, goal, lerp)
+    if not part or not part.Parent or not goal then return end
+    local keep = part.CFrame - part.CFrame.Position
+    pcall(function()
+        part.CFrame = part.CFrame:Lerp(CFrame.new(goal) * keep, lerp or CARRY_LERP)
+    end)
 end
 
 local NAME_KEYS = {
@@ -280,10 +277,6 @@ pcall(function()
 end)
 
 -- // helpers -------------------------------------------------
-local function notify(text)
-    pcall(function() SendNotice:Fire(text) end)
-end
-
 local promptTargets = {}
 local promptAt = 0
 
@@ -312,10 +305,6 @@ local function clearPrompts()
         local r = NPCDialog:FindFirstChild(key)
         if r and r:IsA("RemoteEvent") then pcall(function() r:FireServer() end) end
     end
-    for _, key in ipairs({ "ClearNotices", "ClearAll", "Clear" }) do
-        local r = Notices:FindFirstChild(key)
-        if r and r:IsA("RemoteEvent") then pcall(function() r:FireServer() end) end
-    end
 
     if os.clock() - promptAt > 8 then refreshPromptTargets() end
     for _, d in ipairs(promptTargets) do
@@ -336,7 +325,6 @@ local function rootOf()
     return char and char:FindFirstChild("HumanoidRootPart") or nil
 end
 
--- // the carry point rides in front of us, a little off the floor
 local function carryGoal()
     local r = rootOf()
     if not r then return nil end
@@ -431,6 +419,7 @@ end
 
 -- // stock index ---------------------------------------------
 local stockIndex = { exact = {}, partial = {}, words = {} }
+local stockNames = {}
 local indexAt = 0
 local indexBuilds = 0
 local INDEX_TTL = 10
@@ -463,7 +452,11 @@ local function indexContainer(container)
         local host = resolve(obj)
         if host then
             local bn = boxNameOf(obj)
-            if bn then indexAdd(bn, host) end
+            if bn then
+                indexAdd(bn, host)
+                local nb = norm(bn)
+                if stockNames[nb] == nil then stockNames[nb] = bn end
+            end
             if obj:IsA("Model") or obj:IsA("BasePart") then
                 indexAdd(obj.Name, host)
             end
@@ -473,6 +466,7 @@ end
 
 local function rebuildIndex()
     stockIndex = { exact = {}, partial = {}, words = {} }
+    stockNames = {}
     indexContainer(ShopItems)
     for _, store in ipairs(Stores:GetChildren()) do
         if store ~= ShopItems then indexContainer(store) end
@@ -564,7 +558,7 @@ local function priceOf(name)
     return price and price.Value
 end
 
--- // stock state ---------------------------------------------
+-- // stock state (used for the selected label and the wait loop) ----
 local stockState = {}
 local STOCK_TTL = 8
 
@@ -575,13 +569,7 @@ local function stockOf(name)
     local c = stockState[t]
     if c and os.clock() - c.at < STOCK_TTL then return c.found end
 
-    local found
-    if #stockIndex.partial == 0 then
-        found = true
-    else
-        found = lookup(name) ~= nil
-    end
-
+    local found = lookup(name) ~= nil
     stockState[t] = { found = found, at = os.clock() }
     return found
 end
@@ -830,28 +818,29 @@ local function putOnCounter(host, counter, cashier)
 
     standByItem(part, counter)
 
-    -- // own it for the whole carry so every pose change we make is
-    -- // uploaded to the server and relayed to everyone else
-    claim(host)
-    task.wait(0.15)
+    -- // real grab handshake: ask for ownership, then write the pose
+    -- // around the grant and around the drag, like a genuine click-drag
+    requestOwnership(part)
+    task.wait(0.12)
 
-    -- // take hold: real click, plus the game's own drag handshake
     local vp = aimAt(part.Position)
     mouseDown(vp)
-    task.wait(0.1)
-    fireInteract(host, "Drag")
-    dragTick(host)
-    task.wait(0.25)
-    dragTick(host)
-    task.wait(0.15)
+    task.wait(0.08)
 
-    -- // carry: the remote keeps the server's drag state alive, the
-    -- // local pose is what actually moves the thing for everybody
+    local first = carryGoal() or startPos
+    push(part, first, 1)
+    dragTick(part)
+    task.wait(0.1)
+    push(part, carryGoal() or first, 1)
+    dragTick(part)
+    task.wait(0.08)
+
+    -- // carry: keep the drag alive and keep pushing the part
     local carrying = true
     task.spawn(function()
         while carrying and host.Parent do
-            dragTick(host)
-            pinHost(host, carryGoal(), CARRY_LERP)
+            dragTick(part)
+            push(part, carryGoal(), CARRY_LERP)
             local cam = workspace.CurrentCamera
             if cam then
                 local _, vis = cam:WorldToViewportPoint(top)
@@ -878,8 +867,8 @@ local function putOnCounter(host, counter, cashier)
         if cam then
             pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, top) end)
         end
-        dragTick(host)
-        pinHost(host, top, 0.6)
+        dragTick(part)
+        push(part, top, 0.7)
         aimAt(top)
         task.wait(DRAG_TICK)
     end
@@ -887,10 +876,10 @@ local function putOnCounter(host, counter, cashier)
     carrying = false
     task.wait(0.1)
 
-    -- // let go, then let the server settle it before handing it back
+    -- // let go, then let the server settle on the final pose
     local out = aimAt(top)
     mouseUp(out)
-    task.wait(0.75)
+    task.wait(0.8)
 
     if not itemOnCounter(host, counter) then
         for _ = 1, 2 do
@@ -898,31 +887,31 @@ local function putOnCounter(host, counter, cashier)
             local p = partOf(host)
             if not p then break end
 
+            requestOwnership(p)
+            task.wait(0.1)
             local v2 = aimAt(p.Position)
             mouseDown(v2)
-            task.wait(0.1)
-            fireInteract(host, "Drag")
+            task.wait(0.08)
             for _ = 1, 6 do
-                dragTick(host)
-                pinHost(host, carryGoal() or top, CARRY_LERP)
+                dragTick(p)
+                push(p, carryGoal() or top, 0.8)
                 task.wait(DRAG_TICK)
             end
             for _ = 1, PULL_HOLD do
-                dragTick(host)
-                pinHost(host, top, 0.6)
+                dragTick(p)
+                push(p, top, 0.8)
                 aimAt(top)
                 task.wait(DRAG_TICK)
             end
             local o2 = aimAt(top)
             mouseUp(o2)
-            task.wait(0.75)
+            task.wait(0.8)
 
             if itemOnCounter(host, counter) then break end
         end
     end
 
-    task.wait(0.4)
-    release(host)
+    task.wait(0.3)
     return itemOnCounter(host, counter)
 end
 
@@ -940,6 +929,7 @@ local function snapHome(host)
     if not target then return end
 
     claim(host)
+    task.wait(0.12)
     for _ = 1, 4 do
         if not host.Parent then break end
         setPose(host, target)
@@ -1039,14 +1029,12 @@ end
 local function buyOne(name)
     if not getPlot() then
         say("No plot owned.")
-        notify("You need a plot first.")
         return false
     end
 
     local price = priceOf(name)
     if price and money() < price then
         say(("Can't afford %s ($%d)."):format(name, price))
-        notify(("%s costs $%d — you have $%d."):format(name, price, money()))
         return false
     end
 
@@ -1076,7 +1064,6 @@ local function buyOne(name)
 
     if not storeItem then
         say(("%s never appeared."):format(name))
-        notify(("%s never showed up."):format(name))
         return false
     end
 
@@ -1090,21 +1077,18 @@ local function buyOne(name)
     local counter = nearestCounter(part.Position)
     if not counter then
         say("No counter found.")
-        notify("No counter found.")
         return false
     end
 
     local cashier = cashierFor(counter)
     if not cashier then
         say("No cashier at counter.")
-        notify("No cashier found near that counter.")
         return false
     end
 
     say("Dragging " .. name .. " to the counter...")
     if not putOnCounter(storeItem, counter, cashier) then
         say("Couldn't get " .. name .. " onto the counter.")
-        notify("Couldn't get the item onto the counter.")
         return false
     end
 
@@ -1113,7 +1097,6 @@ local function buyOne(name)
 
     if not bought then
         say("Payment bounced — snapping home anyway.")
-        notify("Purchase didn't register — snapping it home anyway.")
         snapHome(storeItem)
         return true
     end
@@ -1138,12 +1121,10 @@ end
 local function grabSelected()
     if not State.item then
         say("Pick an item first.")
-        notify("Pick an item first.")
         return
     end
     if not getPlot() then
         say("No plot owned.")
-        notify("You need a plot first.")
         return
     end
 
@@ -1152,12 +1133,10 @@ local function grabSelected()
     local obj = findStoreItem(State.item) or findLoose(State.item)
     if not obj then
         say(State.item .. " isn't anywhere.")
-        notify(("%s isn't anywhere right now."):format(State.item))
         return
     end
 
     say("Fetching " .. State.item .. "...")
-    notify("Fetching " .. State.item .. "...")
     enqueue(function()
         local part = partOf(obj)
         local counter = part and nearestCounter(part.Position)
@@ -1172,7 +1151,6 @@ end
 local function grabLoose()
     if not getPlot() then
         say("No plot owned.")
-        notify("You need a plot first.")
         return
     end
 
@@ -1196,12 +1174,10 @@ local function grabLoose()
 
     if #targets == 0 then
         say("Nothing loose to grab.")
-        notify("Nothing loose to grab.")
         return
     end
 
     say(("Hauling %d loose item(s)..."):format(#targets))
-    notify(("Hauling %d loose item(s) to your plot."):format(#targets))
 
     for _, model in ipairs(targets) do
         enqueue(function() snapHome(model) end)
@@ -1210,7 +1186,7 @@ end
 
 -- // auto haul ----------------------------------------------
 local function autoHaulHook(model)
-    if not State.autoHaul or busy[model] or not partOf(model) then return end
+    if not State.autoHaul or not partOf(model) then return end
     if not plotCF() then return end
     enqueue(function() snapHome(model) end)
 end
@@ -1331,7 +1307,7 @@ local search = mk("TextBox", {
     Position = UDim2.fromOffset(10, 42),
     BackgroundColor3 = Color3.fromRGB(26, 28, 31),
     BorderSizePixel = 0,
-    PlaceholderText = "Search all buyable items...",
+    PlaceholderText = "Search items on the shelves...",
     Text = "",
     Font = Enum.Font.Gotham,
     TextSize = 12,
@@ -1438,39 +1414,29 @@ refreshList = function()
     filter = filter:gsub("^%s+", ""):gsub("%s+$", "")
     local purse = money()
 
-    local groups = { {}, {}, {}, {} }
-    local total, outCount = 0, 0
-
-    for _, info in ipairs(ItemInfo:GetChildren()) do
-        local n = info:FindFirstChild("ItemName")
-        local name = n and n.Value or info.Name
-        local price = info:FindFirstChild("Price")
-        if type(name) == "string" and name ~= "" and price and price.Value then
-            total = total + 1
-
-            if filter == "" or name:lower():find(filter, 1, true) then
-                local stocked = stockOf(name)
-                if not stocked then outCount = outCount + 1 end
-
-                local short_ = price.Value > purse
-                local bucket = (short_ and 3 or 1) + (stocked and 0 or 1)
-                table.insert(groups[bucket], {
-                    name = name,
-                    price = price.Value,
-                    stocked = stocked,
-                    short = short_,
+    -- // only what is physically on a shelf right now
+    local entries = {}
+    local shelved = 0
+    for _, display in pairs(stockNames) do
+        shelved = shelved + 1
+        if filter == "" or display:lower():find(filter, 1, true) then
+            if lookup(display) then
+                local price = priceOf(display)
+                table.insert(entries, {
+                    name = display,
+                    price = price,
+                    short = price ~= nil and price > purse,
                 })
             end
         end
     end
 
-    local function byName(a, b) return a.name < b.name end
-    for _, g in ipairs(groups) do table.sort(g, byName) end
+    table.sort(entries, function(a, b) return a.name < b.name end)
 
     local names = {}
-    for i, g in ipairs(groups) do
-        if i <= 2 or not State.affordable then
-            for _, e in ipairs(g) do table.insert(names, e) end
+    for _, e in ipairs(entries) do
+        if not State.affordable or not e.short then
+            table.insert(names, e)
         end
     end
 
@@ -1479,8 +1445,8 @@ refreshList = function()
         tostring(State.affordable), tostring(indexBuilds), filter,
     }, "|")
     if sig == lastSig then
-        diag.Text = ("%d buyable · %d shown · %d out · idx %d")
-            :format(total, #names, outCount, #stockIndex.partial)
+        diag.Text = ("%d on shelves · %d shown · idx %d")
+            :format(shelved, #names, #stockIndex.partial)
         return
     end
     lastSig = sig
@@ -1491,12 +1457,12 @@ refreshList = function()
         local btn = rows[name] or makeRow(name)
         shown[name] = true
 
-        local label = ("  %s   ·   $%d"):format(name, entry.price)
-        if entry.short then
-            label = label .. ("   ·   need $%d"):format(entry.price - purse)
-        end
-        if not entry.stocked then
-            label = label .. "   ·   out"
+        local label = "  " .. name
+        if entry.price then
+            label = label .. ("   ·   $%d"):format(entry.price)
+            if entry.short then
+                label = label .. ("   ·   need $%d"):format(entry.price - purse)
+            end
         end
 
         btn.Visible = true
@@ -1504,7 +1470,6 @@ refreshList = function()
         btn.BackgroundColor3 = (State.item == name) and ROW_BG_SEL or ROW_BG
         btn.Text = label
         btn.TextColor3 = entry.short and Color3.fromRGB(205, 150, 150)
-            or not entry.stocked and Color3.fromRGB(140, 142, 146)
             or (State.item == name) and Color3.fromRGB(210, 255, 218)
             or Color3.fromRGB(215, 216, 219)
     end
@@ -1517,19 +1482,19 @@ refreshList = function()
 
     if #names == 0 then
         emptyLbl.Visible = true
-        if total == 0 then
-            emptyLbl.Text = "No buyable items found in this game."
+        if shelved == 0 then
+            emptyLbl.Text = "Nothing on the shelves. Stand near a shop."
         elseif filter ~= "" then
-            emptyLbl.Text = ("Nothing matching \"%s\"."):format(filter)
+            emptyLbl.Text = ("Nothing matching \"%s\" on the shelves."):format(filter)
         else
-            emptyLbl.Text = "Nothing you can afford right now."
+            emptyLbl.Text = "Nothing you can afford on the shelves."
         end
     else
         emptyLbl.Visible = false
     end
 
-    diag.Text = ("%d buyable · %d shown · %d out · idx %d")
-        :format(total, #names, outCount, #stockIndex.partial)
+    diag.Text = ("%d on shelves · %d shown · idx %d")
+        :format(shelved, #names, #stockIndex.partial)
 
     if rowCount > 420 then
         for name, btn in pairs(rows) do
@@ -1675,7 +1640,6 @@ buyBtn.MouseButton1Click:Connect(function()
     end
     if not State.item then
         say("Pick an item first.")
-        notify("Pick an item first.")
         return
     end
 
@@ -1699,7 +1663,6 @@ buyBtn.MouseButton1Click:Connect(function()
                     local price = priceOf(State.item)
                     if price and money() < price then
                         say("Out of money — stopping.")
-                        notify("Out of money — stopping.")
                         State.running = false
                     end
                 else
@@ -1779,8 +1742,9 @@ task.spawn(function()
 
         local sel = State.item or "none"
         if State.item then
+            stockOf(State.item)
             local c = stockState[norm(State.item)]
-            if c and not c.found then sel = sel .. "  (out of stock)" end
+            if c and not c.found then sel = sel .. "  (not on shelves)" end
         end
         selLbl.Text = "Selected: " .. sel
 
