@@ -1,19 +1,23 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v3.6
+  LT2 · AUTO BUY & HAUL  v3.7
   ------------------------------------------------------------
   • TP you beside the item, take hold of it with the real mouse
     drag, walk it to the counter with the drag remote firing
     every tick, hold the cursor on the countertop, drop it.
-  • Nothing is faked with CFrame during the carry — the server
-    is the one moving the object, so the shopkeeper sees it.
+  • Network ownership is taken BEFORE the carry and released only
+    after the drop settles, so every pose change replicates up to
+    the server and out to every other client — the item really
+    moves for everyone, not just on your screen.
+  • The drag remote still fires every tick so the game's own drag
+    state and the shopkeeper's proximity check stay honest.
   • You stand tight against the counter, square with the NPC.
-  • Ownership is only claimed for the trip home, after the sale.
+  • Ownership is only handed back once the sale is done.
   • "Out" only after exact, containment and word passes all miss.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v3.6"
+local VERSION = "v3.7"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -61,6 +65,10 @@ local DRAG_TICK  = 0.05   -- how often the drag remote is pushed
 local PULL_HOLD  = 14     -- ticks spent holding the cursor on the countertop
 local AIM_AHEAD  = 11     -- how far in front the cursor rides while walking
 
+local CARRY_AHEAD = 2.7   -- how far in front the item floats while carried
+local CARRY_DROP  = 1.6   -- how far below the root the item hangs
+local CARRY_LERP  = 0.55  -- per-tick pull toward the carry point
+
 -- // input ---------------------------------------------------
 local function pressE(hold)
     local dur = hold or 0.45
@@ -97,7 +105,7 @@ end
 
 local function aimAt(worldPos)
     local cam = workspace.CurrentCamera
-    if not cam then return nil end
+    if not cam or not worldPos then return nil end
     local vp, onScreen = cam:WorldToViewportPoint(worldPos)
     if not onScreen then return nil end
     pcall(function() VIM:SendMousePosition(vp.X, vp.Y) end)
@@ -178,7 +186,17 @@ local function setPose(host, cf)
     end
 end
 
--- // ownership (only used once the item is already loose) -----
+-- // per-tick pose pin: this is the write that the server uploads
+-- // because we hold network ownership for the duration of the carry
+local function pinHost(host, goal, lerp)
+    if not host or not host.Parent or not goal then return end
+    local pose = getPose(host)
+    if not pose then return end
+    local target = CFrame.new(goal) * (pose - pose.Position)
+    setPose(host, pose:Lerp(target, lerp or CARRY_LERP))
+end
+
+-- // ownership ------------------------------------------------
 local function claim(host)
     for _, p in ipairs(partsOf(host)) do
         pcall(function() p:SetNetworkOwner(player) end)
@@ -316,6 +334,16 @@ end
 local function rootOf()
     local char = player.Character
     return char and char:FindFirstChild("HumanoidRootPart") or nil
+end
+
+-- // the carry point rides in front of us, a little off the floor
+local function carryGoal()
+    local r = rootOf()
+    if not r then return nil end
+    local fwd = r.CFrame.LookVector
+    fwd = Vector3.new(fwd.X, 0, fwd.Z)
+    if fwd.Magnitude < 0.05 then fwd = Vector3.new(0, 0, 1) end
+    return r.Position + fwd.Unit * CARRY_AHEAD + Vector3.new(0, -CARRY_DROP, 0)
 end
 
 local function getPlot()
@@ -802,34 +830,32 @@ local function putOnCounter(host, counter, cashier)
 
     standByItem(part, counter)
 
-    -- // take hold with the real mouse drag ------------------
+    -- // own it for the whole carry so every pose change we make is
+    -- // uploaded to the server and relayed to everyone else
+    claim(host)
+    task.wait(0.15)
+
+    -- // take hold: real click, plus the game's own drag handshake
     local vp = aimAt(part.Position)
     mouseDown(vp)
-    task.wait(0.12)
+    task.wait(0.1)
+    fireInteract(host, "Drag")
     dragTick(host)
-    task.wait(0.28)
+    task.wait(0.25)
     dragTick(host)
-    task.wait(0.2)
+    task.wait(0.15)
 
-    -- // walk it, cursor held out ahead of us -----------------
-    -- the server is the one moving the object here; we just feed it
+    -- // carry: the remote keeps the server's drag state alive, the
+    -- // local pose is what actually moves the thing for everybody
     local carrying = true
     task.spawn(function()
         while carrying and host.Parent do
             dragTick(host)
-            local r = rootOf()
-            if r then
-                local cam = workspace.CurrentCamera
-                local visible = false
-                if cam then
-                    local _, v = cam:WorldToViewportPoint(top)
-                    visible = v
-                end
-                if visible then
-                    aimAt(top)
-                else
-                    aimAt(r.Position + r.CFrame.LookVector * AIM_AHEAD + Vector3.new(0, 2, 0))
-                end
+            pinHost(host, carryGoal(), CARRY_LERP)
+            local cam = workspace.CurrentCamera
+            if cam then
+                local _, vis = cam:WorldToViewportPoint(top)
+                aimAt(vis and top or (part.Parent and part.Position or top))
             end
             task.wait(DRAG_TICK)
         end
@@ -840,7 +866,7 @@ local function putOnCounter(host, counter, cashier)
     if not walked then hopTo(spot.Position, 12) end
     task.wait(0.2)
 
-    -- // square up and pull it over the edge -----------------
+    -- // square up and pull it over the edge
     local r = rootOf()
     if r then
         pcall(function() player.Character:PivotTo(CFrame.lookAt(r.Position, top)) end)
@@ -853,45 +879,50 @@ local function putOnCounter(host, counter, cashier)
             pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, top) end)
         end
         dragTick(host)
+        pinHost(host, top, 0.6)
         aimAt(top)
         task.wait(DRAG_TICK)
     end
 
     carrying = false
-    task.wait(0.12)
+    task.wait(0.1)
 
-    -- // let go ----------------------------------------------
+    -- // let go, then let the server settle it before handing it back
     local out = aimAt(top)
     mouseUp(out)
-    task.wait(0.8)
+    task.wait(0.75)
 
-    if itemOnCounter(host, counter) then return true end
+    if not itemOnCounter(host, counter) then
+        for _ = 1, 2 do
+            if not host.Parent then break end
+            local p = partOf(host)
+            if not p then break end
 
-    -- // one more honest attempt if it slipped back -----------
-    for _ = 1, 2 do
-        if not host.Parent then break end
-        local p = partOf(host)
-        if not p then break end
+            local v2 = aimAt(p.Position)
+            mouseDown(v2)
+            task.wait(0.1)
+            fireInteract(host, "Drag")
+            for _ = 1, 6 do
+                dragTick(host)
+                pinHost(host, carryGoal() or top, CARRY_LERP)
+                task.wait(DRAG_TICK)
+            end
+            for _ = 1, PULL_HOLD do
+                dragTick(host)
+                pinHost(host, top, 0.6)
+                aimAt(top)
+                task.wait(DRAG_TICK)
+            end
+            local o2 = aimAt(top)
+            mouseUp(o2)
+            task.wait(0.75)
 
-        local v2 = aimAt(p.Position)
-        mouseDown(v2)
-        task.wait(0.1)
-        for _ = 1, 6 do
-            dragTick(host)
-            task.wait(DRAG_TICK)
+            if itemOnCounter(host, counter) then break end
         end
-        for _ = 1, PULL_HOLD do
-            dragTick(host)
-            aimAt(top)
-            task.wait(DRAG_TICK)
-        end
-        local o2 = aimAt(top)
-        mouseUp(o2)
-        task.wait(0.75)
-
-        if itemOnCounter(host, counter) then return true end
     end
 
+    task.wait(0.4)
+    release(host)
     return itemOnCounter(host, counter)
 end
 
