@@ -1,24 +1,25 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v6.0
+  LT2 · AUTO BUY & HAUL  v7.0
   ------------------------------------------------------------
-  v6.0 changes
-  • ClientIsDragging now carries the boolean. The part is only
-    written once the server has actually unanchored it and handed
-    ownership over — that is what makes the move replicate.
-  • Ownership is polled, not guessed. Blind task.wait() is gone.
-  • Writes are held on RenderStepped, so they land after the
-    game's own drag handler each frame instead of losing to it.
-  • Drag is released (re-anchors server-side) before ownership is
-    handed back.
-  • Haul home is staged in hops so the server's carry range never
-    gets exceeded mid-flight.
-  • say() and partsOf() forward-reference bugs fixed.
-  • Live anchored/owner readout on the panel.
+  v7.0
+  • PICK ON SCREEN: click any item in the world and it gets
+    hauled to your plot. Hovering highlights it first.
+  • snapHome now walks the character to the item before the drag
+    starts, because the server refuses a drag that begins out of
+    carry range.
+  • snapHome verifies arrival by distance and re-runs the last
+    leg once if the server pushed the part back.
+  • Click-to-pick reports ownership refusal instead of silently
+    leaving the item where it was.
+  ------------------------------------------------------------
+  v6.x fixes still in: drag boolean, ownership polling,
+  RenderStepped write hold, drag release, staged hops, the
+  say()/partsOf() forward-reference bugs.
   ------------------------------------------------------------
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v6.0"
+local VERSION = "v7.0"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -29,6 +30,7 @@ print("[LT2Haul] booting " .. VERSION)
 local Players = game:GetService("Players")
 local RS      = game:GetService("ReplicatedStorage")
 local RunSvc  = game:GetService("RunService")
+local UIS     = game:GetService("UserInputService")
 local player  = Players.LocalPlayer
 
 -- // remotes -------------------------------------------------
@@ -79,9 +81,10 @@ local State = {
 local queue = {}
 local working = false
 
-local STAND_GAP = 0.55
-local HOP_DIST  = 110
+local STAND_GAP  = 0.55
+local HOP_DIST   = 110
 local HOLD_FRAME = 0.07
+local ARRIVE     = 10
 
 -- // status ---------------------------------------------------
 local status
@@ -133,16 +136,6 @@ local function resolve(host)
     return nil
 end
 
-local function getPose(host)
-    if host:IsA("Model") then
-        local ok, pivot = pcall(function() return host:GetPivot() end)
-        if ok and pivot then return pivot end
-        local part = partOf(host)
-        return part and part.CFrame or nil
-    end
-    return host.CFrame
-end
-
 local function setPose(host, cf)
     if not cf then return end
     if host:IsA("Model") then
@@ -153,9 +146,6 @@ local function setPose(host, cf)
 end
 
 -- // drag primitives -----------------------------------------
--- The second argument is what unanchors the part server side.
--- Without it the part stays anchored and every CFrame write is
--- local-only, which is exactly the "it's just visual" bug.
 local function dragOn(part)
     if not part or not Drag then return end
     pcall(function() Drag:FireServer(part, true) end)
@@ -316,6 +306,51 @@ local function enqueue(fn)
         end
         working = false
     end)
+end
+
+-- // what counts as a movable item ----------------------------
+local SKIP_NAMES = {
+    baseplate = true, terrain = true, counter = true,
+    floor = true, ground = true, wall = true,
+}
+
+local function isItemHost(host)
+    if not host or not host:IsA("Model") then return false end
+    if host:FindFirstChild("Owner") then return true end
+    for _, k in ipairs(NAME_KEYS) do
+        if host:FindFirstChild(k) then return true end
+        local attr = host:GetAttribute(k)
+        if attr ~= nil then return true end
+    end
+    return false
+end
+
+local function pickableFrom(hit)
+    local inst = hit and hit.Instance
+    if not inst then return nil end
+    if player.Character and inst:IsDescendantOf(player.Character) then return nil end
+    if Properties and inst:IsDescendantOf(Properties) then
+        local node = inst
+        for _ = 1, 4 do
+            if node == Properties then break end
+            if isItemHost(node) then return node end
+            node = node.Parent
+        end
+    end
+
+    local node = inst
+    local hops = 0
+    while node and hops < 6 do
+        if isItemHost(node) then return node end
+        node = node.Parent
+        hops = hops + 1
+    end
+
+    if inst:IsA("BasePart") and not SKIP_NAMES[inst.Name:lower()] then
+        if inst.Size.Magnitude < 60 then return inst end
+    end
+
+    return nil
 end
 
 -- // matching ------------------------------------------------
@@ -638,10 +673,24 @@ local function itemOnCounter(host, counter)
     return flat.Magnitude < 10 and math.abs(p.Position.Y - counter.Position.Y) < 10
 end
 
+-- // stand next to a part -------------------------------------
+-- The server only accepts a drag that starts inside carry range,
+-- so the character has to already be there before we fire it.
+local function approach(part)
+    if not part then return end
+    local root = rootOf()
+    local dir = root and (root.Position - part.Position) or Vector3.new(0, 0, 1)
+    dir = Vector3.new(dir.X, 0, dir.Z)
+    if dir.Magnitude < 0.1 then dir = Vector3.new(0, 0, 1) end
+    local p = part.Position + dir.Unit * 5
+    tp(CFrame.lookAt(
+        Vector3.new(p.X, part.Position.Y + 3, p.Z),
+        Vector3.new(part.Position.X, part.Position.Y, part.Position.Z)
+    ))
+    task.wait(0.2)
+end
+
 -- // THE teleport ---------------------------------------------
--- Gate on real state, then hold the write every frame. The game's
--- own drag handler runs on RenderStepped too, but it connected
--- before us, so our write lands last and wins the frame.
 local function forcePose(host, cf, times)
     host = resolve(host)
     if not host or not cf then return false end
@@ -679,14 +728,12 @@ local function toCounter(host, counter, cashier)
     local part = partOf(host)
     if not part then return false end
 
-    -- stand beside the item first: the server checks carry range
-    -- when the drag starts
     local away = counter.Position - part.Position
     away = Vector3.new(away.X, 0, away.Z)
     if away.Magnitude < 0.1 then away = Vector3.new(0, 0, 1) end
-    local approach = part.Position + away.Unit * 6
+    local stand = part.Position + away.Unit * 6
     tp(CFrame.lookAt(
-        Vector3.new(approach.X, part.Position.Y + 3, approach.Z),
+        Vector3.new(stand.X, part.Position.Y + 3, stand.Z),
         Vector3.new(part.Position.X, part.Position.Y, part.Position.Z)
     ))
     task.wait(0.2)
@@ -717,55 +764,70 @@ local function toCounter(host, counter, cashier)
     return itemOnCounter(host, counter)
 end
 
--- // teleport home, in hops -----------------------------------
--- One long jump blows past the carry range and the server drops
--- the item, so walk it home in staged steps with ownership
--- re-checked at every hop.
+-- // haul home, staged and verified ---------------------------
 local function snapHome(host)
     host = resolve(host)
     if not host then return false end
 
     local target = plotCF()
-    if not target then return false end
+    if not target then
+        say("No plot owned.")
+        return false
+    end
 
     local part = partOf(host)
     if not part then return false end
 
+    approach(part)
+    if not waitOwned(part, 2) then
+        say("Ownership refused on " .. tostring(host.Name) .. ".")
+        return false
+    end
+
+    dragOn(part)
+    task.wait(0.08)
+
     local startPos = part.Position
     local endPos = target.Position
     local rot = target - target.Position
-
     local dist = (endPos - startPos).Magnitude
     local steps = math.clamp(math.ceil(dist / HOP_DIST), 1, 10)
 
-    dragOn(part)
-
     for i = 1, steps do
         if not host.Parent or not part.Parent then break end
-
         local p = startPos:Lerp(endPos, i / steps)
         tp(CFrame.new(p + Vector3.new(0, 4, 0)))
-        task.wait(0.1)
-
+        task.wait(0.08)
         waitOwned(part, 1)
         forcePose(host, CFrame.new(p) * rot, 3)
-        task.wait(0.1)
+        task.wait(0.08)
     end
 
-    if host.Parent then
-        forcePose(host, target, 4)
-        task.wait(0.1)
-        dragOff(part)
-        task.wait(0.05)
+    if not host.Parent or not part.Parent then return false end
+
+    forcePose(host, target, 4)
+    task.wait(0.1)
+
+    -- the server shoved it back? redo the last leg once
+    if (part.Position - endPos).Magnitude > ARRIVE then
+        approach(part)
+        waitOwned(part, 1.5)
+        forcePose(host, target, 5)
+        task.wait(0.15)
     end
 
+    local landed = (part.Position - endPos).Magnitude <= ARRIVE
+
+    dragOff(part)
+    task.wait(0.05)
     release(host)
 
     local plot = getPlot()
     if plot then
         tp(CFrame.new(plot.OriginSquare.Position + Vector3.new(0, 6, 0)))
     end
-    return true
+
+    return landed
 end
 
 -- // the sale -------------------------------------------------
@@ -857,7 +919,7 @@ local function buyOne(name)
     if not storeItem then
         local loose = findLoose(name)
         if loose then
-            say("Sending loose " .. name .. " home...")
+            say("Hauling loose " .. name .. " home...")
             snapHome(loose)
             return true
         end
@@ -945,7 +1007,13 @@ local function grabSelected()
     end
 
     say("Hauling " .. State.item .. " home...")
-    enqueue(function() snapHome(obj) end)
+    enqueue(function()
+        if snapHome(obj) then
+            say("Delivered " .. State.item .. " to your base.")
+        else
+            say("Couldn't deliver " .. State.item .. ".")
+        end
+    end)
 end
 
 -- // grab loose ----------------------------------------------
@@ -984,6 +1052,27 @@ local function grabLoose()
 
     for _, model in ipairs(targets) do
         enqueue(function() snapHome(model) end)
+    end
+end
+
+-- // click to pick --------------------------------------------
+local function haulPicked(host)
+    if not host or not host.Parent then
+        say("It vanished before it moved.")
+        return
+    end
+    if not getPlot() then
+        say("No plot owned.")
+        return
+    end
+
+    local label = boxNameOf(host) or host.Name
+    say("Hauling " .. label .. " to your base...")
+
+    if snapHome(host) then
+        say("Delivered " .. label .. " to your base.")
+    else
+        say("Couldn't move " .. label .. ".")
     end
 end
 
@@ -1049,8 +1138,8 @@ local reopen = mk("TextButton", {
 mk("UICorner", { CornerRadius = UDim.new(0, 5) }, reopen)
 
 local panel = mk("Frame", {
-    Size = UDim2.fromOffset(300, 548),
-    Position = UDim2.new(0, 12, 0.5, -274),
+    Size = UDim2.fromOffset(300, 582),
+    Position = UDim2.new(0, 12, 0.5, -291),
     BackgroundColor3 = Color3.fromRGB(16, 17, 19),
     BorderSizePixel = 0,
     Active = true,
@@ -1422,9 +1511,21 @@ mk("UICorner", { CornerRadius = UDim.new(0, 7) }, grabBtn)
 
 toggle("AUTO HAUL", "autoHaul", UDim2.fromOffset(10, 494), false)
 
+local pickBtn = mk("TextButton", {
+    Size = UDim2.new(1, -20, 0, 30),
+    Position = UDim2.fromOffset(10, 522),
+    BackgroundColor3 = Color3.fromRGB(44, 44, 78),
+    BorderSizePixel = 0,
+    Text = "PICK ON SCREEN → PLOT",
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(215, 220, 255),
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 7) }, pickBtn)
+
 status = mk("TextLabel", {
     Size = UDim2.new(1, -20, 0, 20),
-    Position = UDim2.fromOffset(10, 522),
+    Position = UDim2.fromOffset(10, 556),
     BackgroundTransparency = 1,
     Text = "Idle · " .. VERSION,
     Font = Enum.Font.Gotham,
@@ -1433,6 +1534,91 @@ status = mk("TextLabel", {
     TextXAlignment = Enum.TextXAlignment.Left,
     TextTruncate = Enum.TextTruncate.AtEnd,
 }, panel)
+
+-- // pick mode ------------------------------------------------
+local box = Instance.new("SelectionBox")
+box.LineThickness = 0.03
+box.Color3 = Color3.fromRGB(120, 255, 160)
+box.SurfaceTransparency = 1
+box.Visible = false
+box.Parent = gui
+
+local picking = false
+
+local function setPick(on)
+    picking = on
+    pickBtn.Text = on and "CANCEL PICK" or "PICK ON SCREEN → PLOT"
+    pickBtn.BackgroundColor3 = on
+        and Color3.fromRGB(120, 70, 30)
+        or Color3.fromRGB(44, 44, 78)
+    if on then
+        say("Click an item to haul it home. Right-click cancels.")
+    else
+        box.Visible = false
+        box.Adornee = nil
+    end
+end
+
+pickBtn.MouseButton1Click:Connect(function()
+    setPick(not picking)
+end)
+
+local function rayFrom(x, y)
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local ray = cam:ViewportPointToRay(x, y)
+    local params = RaycastParams.new()
+    params.FilterType = RAY_EXCLUDE
+    params.FilterDescendantsInstances = player.Character
+        and { player.Character } or {}
+    return workspace:Raycast(ray.Origin, ray.Direction * 1200, params)
+end
+
+UIS.InputBegan:Connect(function(input, processed)
+    if not picking then return end
+
+    if input.UserInputType == Enum.UserInputType.MouseButton2 then
+        setPick(false)
+        return
+    end
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+    if processed then return end
+
+    local hit = rayFrom(input.Position.X, input.Position.Y)
+    if not hit then
+        say("Nothing under the cursor.")
+        return
+    end
+
+    local host = pickableFrom(hit)
+    if not host then
+        say("That isn't a movable item.")
+        return
+    end
+
+    setPick(false)
+    enqueue(function() haulPicked(host) end)
+end)
+
+task.spawn(function()
+    while gui.Parent do
+        task.wait(0.05)
+        if picking then
+            local loc = UIS:GetMouseLocation()
+            local hit = rayFrom(loc.X, loc.Y)
+            local host = hit and pickableFrom(hit) or nil
+            if host then
+                box.Parent = host
+                box.Adornee = host
+                box.Visible = true
+                selLbl.Text = "Pick: " .. (boxNameOf(host) or host.Name)
+            else
+                box.Visible = false
+                selLbl.Text = "Pick: —"
+            end
+        end
+    end
+end)
 
 -- // wiring -------------------------------------------------
 local function stopRun()
@@ -1522,6 +1708,8 @@ print("[LT2Haul] ready " .. VERSION)
 local function destroy()
     State.running = false
     State.autoHaul = false
+    if picking then setPick(false) end
+    pcall(function() box:Destroy() end)
     pcall(function() gui:Destroy() end)
     getgenv().LT2Haul = nil
 end
@@ -1552,20 +1740,22 @@ task.spawn(function()
         local m = money()
         moneyLbl.Text = "$" .. tostring(m)
 
-        local sel = State.item or "none"
-        if State.item then
-            stockOf(State.item)
-            local c = stockState[norm(State.item)]
-            if c and not c.found then sel = sel .. "  (not on shelves)" end
+        if not picking then
+            local sel = State.item or "none"
+            if State.item then
+                stockOf(State.item)
+                local c = stockState[norm(State.item)]
+                if c and not c.found then sel = sel .. "  (not on shelves)" end
 
-            local h = stockIndex.exact[norm(State.item)]
-            local p = h and h.Parent and partOf(h)
-            if p then
-                sel = sel .. ("  [anch=%s own=%s]")
-                    :format(tostring(p.Anchored), tostring(owned(p)))
+                local h = stockIndex.exact[norm(State.item)]
+                local p = h and h.Parent and partOf(h)
+                if p then
+                    sel = sel .. ("  [anch=%s own=%s]")
+                        :format(tostring(p.Anchored), tostring(owned(p)))
+                end
             end
+            selLbl.Text = "Selected: " .. sel
         end
-        selLbl.Text = "Selected: " .. sel
 
         if m ~= lastMoney then
             lastMoney = m
@@ -1579,7 +1769,7 @@ end)
 task.spawn(function()
     while gui.Parent do
         task.wait(4)
-        if not State.running then refreshList() end
+        if not State.running and not picking then refreshList() end
     end
 end)
 
