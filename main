@@ -1,65 +1,73 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v3.9
+  LT2 · AUTO BUY & HAUL  v4.0
   ------------------------------------------------------------
-  • Grab uses the game's real ownership remote:
+  • Grab uses the game's own ownership remote:
       ClientRequestOwnership(part) -> CFrame -> ClientIsDragging(part)
-    so the server hands the part over and every CFrame write below
-    replicates to the server and to every other client.
-  • No remote can hang startup: all lookups are non-blocking with
-    name fallbacks, so the GUI always builds.
-  • Item list is built from live shelf stock, not ClientItemInfo,
-    so only things that actually exist in a store are listed.
-  • No centre-screen notices — status is on the panel only.
-  • You stand tight against the counter, square with the NPC.
+    so the server hands the part over and every pose write below
+    replicates to the server and to everyone else.
+  • Startup never waits on anything optional. Remotes resolve
+    instantly with fallbacks; the GUI always builds.
+  • Item list comes from live shelf stock, not ClientItemInfo.
+  • No centre-screen notices. Status is on the panel only.
   • BUY doubles as STOP while running.
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v3.9"
+local VERSION = "v4.0"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
 end
+
+print("[LT2Haul] booting " .. VERSION)
 
 local Players = game:GetService("Players")
 local RS      = game:GetService("ReplicatedStorage")
 local player  = Players.LocalPlayer
 local VIM     = game:GetService("VirtualInputManager")
 
--- // non-blocking remote resolution --------------------------
-local function remote(parent, names, timeout)
+-- // remotes: instant, never blocking ------------------------
+local function child(parent, names)
     if not parent then return nil end
-    local tries = math.floor((timeout or 8) / 0.1)
-    for _ = 1, tries do
-        for _, n in ipairs(names) do
-            local r = parent:FindFirstChild(n)
-            if r then return r end
-        end
-        task.wait(0.1)
+    for _, n in ipairs(names) do
+        local r = parent:FindFirstChild(n)
+        if r then return r end
     end
     return nil
 end
 
-local Interaction = RS:WaitForChild("Interaction", 30)
-local Drag        = remote(Interaction, { "ClientIsDragging", "ClientDrag" })
-local Ownership   = remote(Interaction, { "ClientRequestOwnership", "ClientRequestOwner", "RequestOwnership" }, 20)
-local Interact    = remote(Interaction, { "ClientInteracted", "ClientInteract" })
+local Interaction = RS:FindFirstChild("Interaction")
+if not Interaction then
+    for _ = 1, 20 do
+        Interaction = RS:FindFirstChild("Interaction")
+        if Interaction then break end
+        task.wait(0.1)
+    end
+end
+
+local Drag      = child(Interaction, { "ClientIsDragging", "ClientDrag" })
+local Ownership = child(Interaction, { "ClientRequestOwnership", "ClientRequestOwner", "RequestOwnership" })
+local Interact  = child(Interaction, { "ClientInteracted", "ClientInteract" })
 
 local NPCDialog     = RS:FindFirstChild("NPCDialog")
-local PlayerChatted = NPCDialog and remote(NPCDialog, { "PlayerChatted" }, 10) or nil
-local SetChatting   = NPCDialog and remote(NPCDialog, { "SetChattingValue" }, 5) or nil
-local PromptChat    = NPCDialog and remote(NPCDialog, { "PromptChat" }, 10) or nil
-local ItemInfo      = remote(RS, { "ClientItemInfo", "ItemInfo" }, 20)
+local PlayerChatted = child(NPCDialog, { "PlayerChatted" })
+local SetChatting   = child(NPCDialog, { "SetChattingValue" })
+local PromptChat    = child(NPCDialog, { "PromptChat" })
+local ItemInfo      = child(RS, { "ClientItemInfo", "ItemInfo" })
 
-local chatEvents  = RS:FindFirstChild("DefaultSystemChatEvents")
+local chatEvents = RS:FindFirstChild("DefaultSystemChatEvents")
     or RS:FindFirstChild("DefaultChatSystemChatEvents")
-local sayRequest  = chatEvents and chatEvents:FindFirstChild("SayMessageRequest")
+local sayRequest = chatEvents and chatEvents:FindFirstChild("SayMessageRequest")
 
-local Stores       = workspace:WaitForChild("Stores", 60)
-local ShopItems    = Stores:WaitForChild("ShopItems", 60)
-local PlayerModels = workspace:WaitForChild("PlayerModels", 60)
-local LogModels    = workspace:WaitForChild("LogModels", 60)
-local Properties   = workspace:WaitForChild("Properties", 60)
+if not Drag then warn("[LT2Haul] ClientIsDragging not found") end
+if not Ownership then warn("[LT2Haul] ClientRequestOwnership not found") end
+
+-- // workspace ----------------------------------------------
+local Stores       = workspace:FindFirstChild("Stores")
+local ShopItems    = Stores and Stores:FindFirstChild("ShopItems")
+local PlayerModels = workspace:FindFirstChild("PlayerModels")
+local LogModels    = workspace:FindFirstChild("LogModels")
+local Properties   = workspace:FindFirstChild("Properties")
 
 local RAY_EXCLUDE = Enum.RaycastFilterType.Exclude or Enum.RaycastFilterType.Blacklist
 
@@ -75,7 +83,6 @@ local STAND_GAP  = 0.55
 local DRAG_TICK  = 0.05
 local PULL_HOLD  = 14
 local AIM_AHEAD  = 11
-
 local CARRY_AHEAD = 2.7
 local CARRY_DROP  = 1.6
 local CARRY_LERP  = 0.6
@@ -218,7 +225,6 @@ local function release(host)
     end
 end
 
--- // pose push: only replicates once the server has granted the part
 local function push(part, goal, lerp)
     if not part or not part.Parent or not goal then return end
     local keep = part.CFrame - part.CFrame.Position
@@ -227,6 +233,7 @@ local function push(part, goal, lerp)
     end)
 end
 
+-- // names ----------------------------------------------------
 local NAME_KEYS = {
     "BoxItemName", "ItemName", "PurchasedBoxItemName",
     "DisplayName", "Item",
@@ -353,6 +360,7 @@ local function carryGoal()
 end
 
 local function getPlot()
+    if not Properties then return nil end
     for _, prop in ipairs(Properties:GetChildren()) do
         local owner = prop:FindFirstChild("Owner")
         if owner and owner.Value == player and prop:FindFirstChild("OriginSquare") then
@@ -393,7 +401,7 @@ local function enqueue(fn)
     end)
 end
 
--- // name matching ------------------------------------------
+-- // matching ------------------------------------------------
 local function norm(s)
     return (tostring(s):lower():gsub("[%s_%-%./]", ""))
 end
@@ -466,6 +474,7 @@ local function indexAdd(tok, host)
 end
 
 local function indexContainer(container)
+    if not container then return end
     for _, obj in ipairs(container:GetDescendants()) do
         local host = resolve(obj)
         if host then
@@ -486,8 +495,10 @@ local function rebuildIndex()
     stockIndex = { exact = {}, partial = {}, words = {} }
     stockNames = {}
     indexContainer(ShopItems)
-    for _, store in ipairs(Stores:GetChildren()) do
-        if store ~= ShopItems then indexContainer(store) end
+    if Stores then
+        for _, store in ipairs(Stores:GetChildren()) do
+            if store ~= ShopItems then indexContainer(store) end
+        end
     end
     for _, folder in ipairs(shopFolders()) do indexContainer(folder) end
     indexAt = os.clock()
@@ -554,14 +565,16 @@ end
 local function findLoose(name)
     local best, bestScore = nil, 0
     for _, container in ipairs({ PlayerModels, LogModels }) do
-        for _, obj in ipairs(container:GetChildren()) do
-            local host = resolve(obj)
-            if host and partOf(host) then
-                local owner = host:FindFirstChild("Owner")
-                if owner and (owner.Value == nil or owner.Value == player) then
-                    local s = score(host, name)
-                    if s > bestScore then
-                        best, bestScore = host, s
+        if container then
+            for _, obj in ipairs(container:GetChildren()) do
+                local host = resolve(obj)
+                if host and partOf(host) then
+                    local owner = host:FindFirstChild("Owner")
+                    if owner and (owner.Value == nil or owner.Value == player) then
+                        local s = score(host, name)
+                        if s > bestScore then
+                            best, bestScore = host, s
+                        end
                     end
                 end
             end
@@ -593,15 +606,17 @@ local function stockOf(name)
     return found
 end
 
--- // counter + cashier resolution ----------------------------
+-- // counters -------------------------------------------------
 local counters = {}
 
 local function refreshCounters()
     local found = {}
-    for _, store in ipairs(Stores:GetChildren()) do
-        for _, d in ipairs(store:GetDescendants()) do
-            if d.Name == "Counter" and d:IsA("BasePart") then
-                table.insert(found, d)
+    if Stores then
+        for _, store in ipairs(Stores:GetChildren()) do
+            for _, d in ipairs(store:GetDescendants()) do
+                if d.Name == "Counter" and d:IsA("BasePart") then
+                    table.insert(found, d)
+                end
             end
         end
     end
@@ -629,12 +644,14 @@ local function cashierFor(counter)
     end
 
     local best, bestDist
-    for _, store in ipairs(Stores:GetChildren()) do
-        for _, d in ipairs(store:GetDescendants()) do
-            if d:IsA("Model") and d:FindFirstChild("Head") and d.PrimaryPart then
-                local dist = (d.PrimaryPart.Position - counter.Position).Magnitude
-                if not bestDist or dist < bestDist then
-                    best, bestDist = d, dist
+    if Stores then
+        for _, store in ipairs(Stores:GetChildren()) do
+            for _, d in ipairs(store:GetDescendants()) do
+                if d:IsA("Model") and d:FindFirstChild("Head") and d.PrimaryPart then
+                    local dist = (d.PrimaryPart.Position - counter.Position).Magnitude
+                    if not bestDist or dist < bestDist then
+                        best, bestDist = d, dist
+                    end
                 end
             end
         end
@@ -649,7 +666,7 @@ local function idFor(cashier)
     return cashierIDs[cashier.Name]
 end
 
--- // positioning: front face of the counter -------------------
+-- // counter geometry ----------------------------------------
 local function counterFront(counter, cashier)
     local dir
     local npc = cashier and partOf(cashier)
@@ -712,8 +729,7 @@ local function counterSpot(counter, cashier)
 end
 
 local function standAtCounter(counter, cashier)
-    local hrp = rootOf()
-    if not hrp then return false end
+    if not rootOf() then return false end
 
     local dir = counterFront(counter, cashier)
     local goal = counterSpot(counter, cashier)
@@ -759,7 +775,7 @@ local function itemOnCounter(host, counter)
     return flat.Magnitude < 9 and math.abs(p.Position.Y - counter.Position.Y) < 9
 end
 
--- // put the item on the counter ------------------------------
+-- // drag to counter ------------------------------------------
 local function standByItem(part, counter)
     local char = player.Character
     if not char or not char.PrimaryPart then return end
@@ -837,7 +853,8 @@ local function putOnCounter(host, counter, cashier)
 
     standByItem(part, counter)
 
-    -- // real grab handshake
+    -- // real grab: ownership request, then pose writes around the
+    -- // grant and around the drag, same order as a genuine click-drag
     requestOwnership(part)
     task.wait(0.12)
 
@@ -958,7 +975,7 @@ local function snapHome(host)
     end
 end
 
--- // answering the prompt ------------------------------------
+-- // prompt answering -----------------------------------------
 local function answerYes(cashier, dialog, cycle)
     if not PlayerChatted then return end
     local payload = { Character = cashier, Name = cashier.Name, ID = idFor(cashier) }
@@ -977,17 +994,20 @@ end
 local function talkAndBuy(cashier, counter, spotCF)
     local result
 
-    local conn = PlayerModels.ChildAdded:Connect(function(obj)
-        task.spawn(function()
-            local host = resolve(obj)
-            if not host then return end
-            local owner = host:WaitForChild("Owner", 5)
-            local box = host:WaitForChild("PurchasedBoxItemName", 5)
-            if owner and owner.Value == player and box then
-                result = host
-            end
+    local conn
+    if PlayerModels then
+        conn = PlayerModels.ChildAdded:Connect(function(obj)
+            task.spawn(function()
+                local host = resolve(obj)
+                if not host then return end
+                local owner = host:WaitForChild("Owner", 5)
+                local box = host:WaitForChild("PurchasedBoxItemName", 5)
+                if owner and owner.Value == player and box then
+                    result = host
+                end
+            end)
         end)
-    end)
+    end
 
     for attempt = 1, 3 do
         if result then break end
@@ -1033,7 +1053,7 @@ local function talkAndBuy(cashier, counter, spotCF)
         end
     end
 
-    conn:Disconnect()
+    if conn then conn:Disconnect() end
     if SetChatting then
         pcall(function() SetChatting:InvokeServer(0) end)
         pcall(function() SetChatting:InvokeServer(false) end)
@@ -1133,7 +1153,7 @@ local function buyOne(name)
     return true
 end
 
--- // grab selected (no paying) -------------------------------
+-- // grab selected --------------------------------------------
 local function grabSelected()
     if not State.item then
         say("Pick an item first.")
@@ -1163,7 +1183,7 @@ local function grabSelected()
     end)
 end
 
--- // grab all loose ------------------------------------------
+-- // grab loose ----------------------------------------------
 local function grabLoose()
     if not getPlot() then
         say("No plot owned.")
@@ -1173,16 +1193,18 @@ local function grabLoose()
     local root = rootOf()
     local targets = {}
 
-    for _, log in ipairs(LogModels:GetChildren()) do
-        if log.Name:sub(1, 6) == "Loose_" then
-            local part = partOf(log)
-            local owner = log:FindFirstChild("Owner")
-            if part and owner then
-                local mine = owner.Value == player
-                local stray = owner.Value == nil and root
-                    and (part.Position - root.Position).Magnitude < 150
-                if mine or stray then
-                    table.insert(targets, log)
+    if LogModels then
+        for _, log in ipairs(LogModels:GetChildren()) do
+            if log.Name:sub(1, 6) == "Loose_" then
+                local part = partOf(log)
+                local owner = log:FindFirstChild("Owner")
+                if part and owner then
+                    local mine = owner.Value == player
+                    local stray = owner.Value == nil and root
+                        and (part.Position - root.Position).Magnitude < 150
+                    if mine or stray then
+                        table.insert(targets, log)
+                    end
                 end
             end
         end
@@ -1208,6 +1230,7 @@ local function autoHaulHook(model)
 end
 
 local function watch(container)
+    if not container then return end
     container.ChildAdded:Connect(function(obj)
         task.spawn(function()
             local host = resolve(obj)
@@ -1225,14 +1248,20 @@ watch(PlayerModels)
 watch(LogModels)
 
 -- // GUI -----------------------------------------------------
-local guiHost = game:GetService("CoreGui")
-pcall(function() if gethui then guiHost = gethui() end end)
-
 local gui = Instance.new("ScreenGui")
 gui.Name = "LT2Haul"
 gui.ResetOnSpawn = false
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = guiHost
+
+local parented = false
+pcall(function()
+    local h = (gethui and gethui()) or game:GetService("CoreGui")
+    gui.Parent = h
+    parented = true
+end)
+if not parented then
+    pcall(function() gui.Parent = player:WaitForChild("PlayerGui", 10) end)
+end
 
 local function mk(class, props, parent)
     local obj = Instance.new(class)
@@ -1723,6 +1752,7 @@ search:GetPropertyChangedSignal("Text"):Connect(refreshList)
 
 rebuildIndex()
 refreshList()
+print("[LT2Haul] ready " .. VERSION)
 
 local function destroy()
     State.running = false
@@ -1746,8 +1776,10 @@ local function queueRebuild()
         if not State.running then refreshList() end
     end)
 end
-pcall(function() Stores.DescendantAdded:Connect(queueRebuild) end)
-pcall(function() Stores.DescendantRemoving:Connect(queueRebuild) end)
+if Stores then
+    pcall(function() Stores.DescendantAdded:Connect(queueRebuild) end)
+    pcall(function() Stores.DescendantRemoving:Connect(queueRebuild) end)
+end
 
 local lastMoney = -1
 task.spawn(function()
