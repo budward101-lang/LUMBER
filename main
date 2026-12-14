@@ -1,22 +1,31 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v7.1-mumu
+  LT2 · AUTO BUY & HAUL  v7.2-grab
   ------------------------------------------------------------
   Android / emulator build (MuMu Player, LDPlayer, Delta, Codex).
 
-  v7.1-mumu
-  • Touch input: tap-to-pick works with Touch and MouseButton1,
-    so both native touch and MuMu mouse-mapping are supported.
-  • Two-tap pick: first tap marks and highlights the item, a
-    second tap on the same item hauls it. Two-finger tap cancels.
-  • Panel auto-scales to the viewport, anchors mid-left clear of
-    the thumbstick, and the header drags with touch.
-  • Touch-sized rows/buttons, wider scrollbar, IgnoreGuiInset.
-  • Hotkeys P / X / "-" for keymapped setups, ignored while the
-    search box has focus.
-  • findStoreItem yields so the emulator CPU isn't pinned.
+  v7.2-grab  — grab actually works on emulator
+  • Every button fires on Activated AND MouseButton1Click with a
+    debounce, so touch-forwarded taps land.
+  • World taps use UserInputService.TouchTapInWorld, which is the
+    mobile-correct signal and reports UI-taps separately, instead
+    of relying on InputBegan + processed == false (Roblox's touch
+    layer sets processed true and was eating every tap).
+  • Tap coordinates are converted from screen to viewport space
+    (GuiInset corrected) before ViewportPointToRay, which was
+    aiming ~40px off on emulator.
+  • Aim assist: a tap that misses everything snaps to the nearest
+    item inside the tap cone, so sloppy taps still land.
+  • GRAB NEAREST button: picks the closest item to the character,
+    no aiming at all.
+  • Panel minimizes itself while picking, so it never covers the
+    item you're trying to tap. The reopen chip becomes CANCEL.
+  • pickableFrom accepts anything inside a known container, not
+    just models that happen to expose Owner/ItemName.
+  • Failures now print to the console and turn the status red.
 
-  v7.0 still in: pick-on-screen, approach-before-drag,
-  arrival verification with one re-run of the last leg,
+  v7.1 still in: touch layer, two-tap confirm, auto-scaled
+  draggable panel, touch-sized controls, hotkeys.
+  v7.0 still in: approach-before-drag, arrival verification,
   ownership refusal reporting.
   v6.x still in: drag boolean, ownership polling, RenderStepped
   write hold, drag release, staged hops, say()/partsOf() order.
@@ -24,7 +33,7 @@
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v7.1-mumu"
+local VERSION = "v7.2-grab"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -32,13 +41,12 @@ end
 
 print("[LT2Haul] booting " .. VERSION)
 
-local Players = game:GetService("Players")
-local RS      = game:GetService("ReplicatedStorage")
-local RunSvc  = game:GetService("RunService")
-local UIS     = game:GetService("UserInputService")
-local player  = Players.LocalPlayer
-
-local IS_TOUCH = UIS.TouchEnabled
+local Players  = game:GetService("Players")
+local RS       = game:GetService("ReplicatedStorage")
+local RunSvc   = game:GetService("RunService")
+local UIS      = game:GetService("UserInputService")
+local GuiSvc   = game:GetService("GuiService")
+local player   = Players.LocalPlayer
 
 -- // remotes -------------------------------------------------
 local function child(parent, names)
@@ -96,7 +104,18 @@ local ARRIVE     = 10
 -- // status ---------------------------------------------------
 local status
 local function say(text)
-    if status then status.Text = text end
+    if status then
+        status.TextColor3 = Color3.fromRGB(150, 200, 255)
+        status.Text = text
+    end
+end
+
+local function sayFail(text)
+    if status then
+        status.TextColor3 = Color3.fromRGB(255, 150, 150)
+        status.Text = text
+    end
+    warn("[LT2Haul] " .. text)
 end
 
 -- // caches and parts ---------------------------------------
@@ -319,7 +338,22 @@ end
 local SKIP_NAMES = {
     baseplate = true, terrain = true, counter = true,
     floor = true, ground = true, wall = true,
+    sign = true, light = true, shelf = true, shelfitem = true,
 }
+
+local CONTAINERS = { "Properties", "PlayerModels", "LogModels", "ShopItems", "Stores" }
+
+local function inKnownContainer(host)
+    local node = host
+    for _ = 1, 8 do
+        if not node or node == workspace then return false end
+        for _, n in ipairs(CONTAINERS) do
+            if node.Name == n then return true end
+        end
+        node = node.Parent
+    end
+    return false
+end
 
 local function isItemHost(host)
     if not host or not host:IsA("Model") then return false end
@@ -329,6 +363,9 @@ local function isItemHost(host)
         local attr = host:GetAttribute(k)
         if attr ~= nil then return true end
     end
+    if host:FindFirstChildWhichIsA("BasePart", true) and inKnownContainer(host) then
+        return true
+    end
     return false
 end
 
@@ -336,25 +373,17 @@ local function pickableFrom(hit)
     local inst = hit and hit.Instance
     if not inst then return nil end
     if player.Character and inst:IsDescendantOf(player.Character) then return nil end
-    if Properties and inst:IsDescendantOf(Properties) then
-        local node = inst
-        for _ = 1, 4 do
-            if node == Properties then break end
-            if isItemHost(node) then return node end
-            node = node.Parent
-        end
-    end
 
     local node = inst
     local hops = 0
-    while node and hops < 6 do
+    while node and hops < 8 do
         if isItemHost(node) then return node end
         node = node.Parent
         hops = hops + 1
     end
 
     if inst:IsA("BasePart") and not SKIP_NAMES[inst.Name:lower()] then
-        if inst.Size.Magnitude < 60 then return inst end
+        if inst.Size.Magnitude < 220 then return inst end
     end
 
     return nil
@@ -684,8 +713,6 @@ local function itemOnCounter(host, counter)
 end
 
 -- // stand next to a part -------------------------------------
--- The server only accepts a drag that starts inside carry range,
--- so the character has to already be there before we fire it.
 local function approach(part)
     if not part then return end
     local root = rootOf()
@@ -781,7 +808,7 @@ local function snapHome(host)
 
     local target = plotCF()
     if not target then
-        say("No plot owned.")
+        sayFail("No plot owned.")
         return false
     end
 
@@ -790,7 +817,7 @@ local function snapHome(host)
 
     approach(part)
     if not waitOwned(part, 2) then
-        say("Ownership refused on " .. tostring(host.Name) .. ".")
+        sayFail("Ownership refused on " .. tostring(host.Name) .. ".")
         return false
     end
 
@@ -818,7 +845,6 @@ local function snapHome(host)
     forcePose(host, target, 4)
     task.wait(0.1)
 
-    -- the server shoved it back? redo the last leg once
     if (part.Position - endPos).Magnitude > ARRIVE then
         approach(part)
         waitOwned(part, 1.5)
@@ -913,13 +939,13 @@ end
 -- // core ----------------------------------------------------
 local function buyOne(name)
     if not getPlot() then
-        say("No plot owned.")
+        sayFail("No plot owned.")
         return false
     end
 
     local price = priceOf(name)
     if price and money() < price then
-        say(("Can't afford %s ($%d)."):format(name, price))
+        sayFail(("Can't afford %s ($%d)."):format(name, price))
         return false
     end
 
@@ -945,32 +971,32 @@ local function buyOne(name)
     end
 
     if not storeItem then
-        say(("%s never appeared."):format(name))
+        sayFail(("%s never appeared."):format(name))
         return false
     end
 
     storeItem = resolve(storeItem)
     local part = storeItem and partOf(storeItem)
     if not part then
-        say("No grabbable part on " .. name .. ".")
+        sayFail("No grabbable part on " .. name .. ".")
         return false
     end
 
     local counter = nearestCounter(part.Position)
     if not counter then
-        say("No counter found.")
+        sayFail("No counter found.")
         return false
     end
 
     local cashier = cashierFor(counter)
     if not cashier then
-        say("No cashier at counter.")
+        sayFail("No cashier at counter.")
         return false
     end
 
     say("Moving " .. name .. " to the counter...")
     if not toCounter(storeItem, counter, cashier) then
-        say("Couldn't place " .. name .. " on the counter.")
+        sayFail("Couldn't place " .. name .. " on the counter.")
         release(storeItem)
         return false
     end
@@ -1002,17 +1028,17 @@ end
 -- // grab selected --------------------------------------------
 local function grabSelected()
     if not State.item then
-        say("Pick an item first.")
+        sayFail("Pick an item first.")
         return
     end
     if not getPlot() then
-        say("No plot owned.")
+        sayFail("No plot owned.")
         return
     end
 
     local obj = findStoreItem(State.item) or findLoose(State.item)
     if not obj then
-        say(State.item .. " isn't anywhere.")
+        sayFail(State.item .. " isn't anywhere.")
         return
     end
 
@@ -1021,7 +1047,7 @@ local function grabSelected()
         if snapHome(obj) then
             say("Delivered " .. State.item .. " to your base.")
         else
-            say("Couldn't deliver " .. State.item .. ".")
+            sayFail("Couldn't deliver " .. State.item .. ".")
         end
     end)
 end
@@ -1029,7 +1055,7 @@ end
 -- // grab loose ----------------------------------------------
 local function grabLoose()
     if not getPlot() then
-        say("No plot owned.")
+        sayFail("No plot owned.")
         return
     end
 
@@ -1054,7 +1080,7 @@ local function grabLoose()
     end
 
     if #targets == 0 then
-        say("Nothing loose to grab.")
+        sayFail("Nothing loose to grab.")
         return
     end
 
@@ -1065,14 +1091,14 @@ local function grabLoose()
     end
 end
 
--- // click / tap to pick --------------------------------------
+-- // haul a picked host ---------------------------------------
 local function haulPicked(host)
     if not host or not host.Parent then
-        say("It vanished before it moved.")
+        sayFail("It vanished before it moved.")
         return
     end
     if not getPlot() then
-        say("No plot owned.")
+        sayFail("No plot owned.")
         return
     end
 
@@ -1082,8 +1108,35 @@ local function haulPicked(host)
     if snapHome(host) then
         say("Delivered " .. label .. " to your base.")
     else
-        say("Couldn't move " .. label .. ".")
+        sayFail("Couldn't move " .. label .. ".")
     end
+end
+
+-- // nearest pickable (no aiming) -----------------------------
+local function nearestPickable(maxDist)
+    local root = rootOf()
+    if not root then return nil end
+
+    local best, bestD
+    local seen = 0
+    for _, container in ipairs({ Properties, PlayerModels, LogModels, Stores }) do
+        if container then
+            for _, d in ipairs(container:GetDescendants()) do
+                seen = seen + 1
+                if seen % 400 == 0 then task.wait() end
+                if d:IsA("Model") and isItemHost(d) then
+                    local p = partOf(d)
+                    if p and p.Parent then
+                        local dist = (p.Position - root.Position).Magnitude
+                        if dist <= maxDist and (not bestD or dist < bestD) then
+                            best, bestD = d, dist
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestD
 end
 
 -- // auto haul ----------------------------------------------
@@ -1146,7 +1199,21 @@ local function mk(class, props, parent)
     return obj
 end
 
--- mobile-sized reopen chip
+-- one handler for touch + mouse, debounced against double fire
+local function onPress(btn, fn)
+    local last = 0
+    local function go()
+        local now = os.clock()
+        if now - last < 0.18 then return end
+        last = now
+        local ok, err = pcall(fn)
+        if not ok then warn("[LT2Haul] press: " .. tostring(err)) end
+    end
+    pcall(function() btn.Activated:Connect(go) end)
+    pcall(function() btn.MouseButton1Click:Connect(go) end)
+    return btn
+end
+
 local reopen = mk("TextButton", {
     Size = UDim2.fromOffset(140, 36),
     Position = UDim2.fromOffset(10, 10),
@@ -1188,6 +1255,7 @@ local header = mk("Frame", {
     Size = UDim2.new(1, 0, 0, 36),
     BackgroundColor3 = Color3.fromRGB(24, 26, 29),
     BorderSizePixel = 0,
+    Active = true,
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 8) }, header)
 
@@ -1284,6 +1352,7 @@ local diag = mk("TextLabel", {
     TextSize = 9,
     TextColor3 = Color3.fromRGB(110, 112, 116),
     TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
 }, panel)
 
 local selLbl = mk("TextLabel", {
@@ -1324,7 +1393,7 @@ local function makeRow(name)
     }, list)
     mk("UICorner", { CornerRadius = UDim.new(0, 5) }, btn)
 
-    btn.MouseButton1Click:Connect(function()
+    onPress(btn, function()
         State.item = (State.item == name) and nil or name
         refreshList()
     end)
@@ -1380,11 +1449,7 @@ refreshList = function()
         tostring(#names), tostring(purse), tostring(State.item),
         tostring(State.affordable), tostring(indexBuilds), filter,
     }, "|")
-    if sig == lastSig then
-        diag.Text = ("%d on shelves · %d shown · idx %d")
-            :format(shelved, #names, #stockIndex.partial)
-        return
-    end
+    if sig == lastSig then return end
     lastSig = sig
 
     local shown = {}
@@ -1428,9 +1493,6 @@ refreshList = function()
     else
         emptyLbl.Visible = false
     end
-
-    diag.Text = ("%d on shelves · %d shown · idx %d")
-        :format(shelved, #names, #stockIndex.partial)
 
     if rowCount > 420 then
         for name, btn in pairs(rows) do
@@ -1479,7 +1541,7 @@ local function toggle(label, key, pos, default, width)
     end
 
     paint()
-    btn.MouseButton1Click:Connect(function()
+    onPress(btn, function()
         State[key] = not State[key]
         paint()
         if key == "affordable" then refreshList() end
@@ -1502,7 +1564,7 @@ local refreshBtn = mk("TextButton", {
     TextColor3 = Color3.fromRGB(200, 201, 204),
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, refreshBtn)
-refreshBtn.MouseButton1Click:Connect(function()
+onPress(refreshBtn, function()
     stockState = {}
     lastSig = nil
     rebuildIndex()
@@ -1549,6 +1611,18 @@ mk("UICorner", { CornerRadius = UDim.new(0, 7) }, grabBtn)
 
 toggle("AUTO HAUL", "autoHaul", UDim2.fromOffset(10, 532), false, 140)
 
+local nearestBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(150, 32),
+    Position = UDim2.fromOffset(160, 532),
+    BackgroundColor3 = Color3.fromRGB(58, 42, 78),
+    BorderSizePixel = 0,
+    Text = "GRAB NEAREST",
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextColor3 = Color3.fromRGB(232, 214, 255),
+}, panel)
+mk("UICorner", { CornerRadius = UDim.new(0, 6) }, nearestBtn)
+
 local pickBtn = mk("TextButton", {
     Size = UDim2.new(1, -20, 0, 36),
     Position = UDim2.fromOffset(10, 568),
@@ -1565,7 +1639,7 @@ mk("TextLabel", {
     Size = UDim2.new(1, -20, 0, 14),
     Position = UDim2.fromOffset(10, 606),
     BackgroundTransparency = 1,
-    Text = "tap item = mark · tap again = haul · two-finger tap = cancel",
+    Text = "tap item = mark · tap again = haul · chip cancels",
     Font = Enum.Font.Gotham,
     TextSize = 9,
     TextColor3 = Color3.fromRGB(120, 124, 132),
@@ -1586,7 +1660,7 @@ status = mk("TextLabel", {
 }, panel)
 
 -- // pick mode ------------------------------------------------
-local hl
+local hl, selBox
 pcall(function()
     hl = Instance.new("Highlight")
     hl.FillColor = Color3.fromRGB(120, 255, 160)
@@ -1595,22 +1669,34 @@ pcall(function()
     hl.OutlineTransparency = 0.1
     pcall(function() hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop end)
     hl.Parent = gui
+
+    selBox = Instance.new("SelectionBox")
+    selBox.LineThickness = 0.05
+    selBox.Color3 = Color3.fromRGB(120, 255, 160)
+    selBox.SurfaceTransparency = 1
+    selBox.Visible = false
+    selBox.Parent = gui
 end)
 
 local picking = false
 local pickedHost = nil
+local lastDiag = ""
 
 local function clearMark()
     pickedHost = nil
-    if hl then
-        hl.Adornee = nil
+    if hl then hl.Adornee = nil end
+    if selBox then
+        selBox.Adornee = nil
+        selBox.Visible = false
     end
 end
 
 local function mark(host)
     pickedHost = host
-    if hl then
-        hl.Adornee = host
+    if hl then hl.Adornee = host end
+    if selBox then
+        selBox.Adornee = host
+        selBox.Visible = true
     end
 end
 
@@ -1620,45 +1706,127 @@ local function setPick(on)
     pickBtn.BackgroundColor3 = on
         and Color3.fromRGB(120, 70, 30)
         or Color3.fromRGB(44, 44, 78)
+
     if on then
+        panel.Visible = false
+        reopen.Visible = true
+        reopen.Text = "CANCEL PICK"
+        reopen.TextColor3 = Color3.fromRGB(255, 220, 170)
+        reopen.BackgroundColor3 = Color3.fromRGB(90, 55, 24)
         say("Tap an item to mark it. Tap it again to haul.")
     else
         clearMark()
+        panel.Visible = true
+        reopen.Visible = false
+        reopen.Text = "LT2 HAUL " .. VERSION
+        reopen.TextColor3 = Color3.fromRGB(190, 255, 200)
+        reopen.BackgroundColor3 = Color3.fromRGB(24, 26, 29)
     end
 end
 
-pickBtn.MouseButton1Click:Connect(function()
-    setPick(not picking)
-end)
-
-local function rayFrom(x, y)
+-- // screen -> viewport, inset corrected ----------------------
+local function toViewport(x, y)
     local cam = workspace.CurrentCamera
     if not cam then return nil end
-    local ray = cam:ViewportPointToRay(x, y)
+    local inset = Vector2.zero
+    pcall(function()
+        local top = GuiSvc:GetGuiInset()
+        if typeof(top) == "Vector2" then inset = top end
+    end)
+    local vp = cam.ViewportSize
+    local vx = math.clamp(x - inset.X, 0, math.max(vp.X - 1, 0))
+    local vy = math.clamp(y - inset.Y, 0, math.max(vp.Y - 1, 0))
+    return vx, vy, cam
+end
+
+local function rayFrom(x, y)
+    local vx, vy, cam = toViewport(x, y)
+    if not cam then return nil end
+    local ray = cam:ViewportPointToRay(vx, vy)
     local params = RaycastParams.new()
     params.FilterType = RAY_EXCLUDE
     params.FilterDescendantsInstances = player.Character
         and { player.Character } or {}
-    return workspace:Raycast(ray.Origin, ray.Direction * 1200, params)
+    return workspace:Raycast(ray.Origin, ray.Direction * 1500, params)
 end
 
-local touches = {}
-local function touchCount()
-    local n = 0
-    for _ in pairs(touches) do n = n + 1 end
-    return n
+local function overUI(x, y)
+    for _, obj in ipairs({ panel, reopen }) do
+        if obj.Visible then
+            local ap, as = obj.AbsolutePosition, obj.AbsoluteSize
+            if x >= ap.X and x <= ap.X + as.X
+                and y >= ap.Y and y <= ap.Y + as.Y then
+                return true
+            end
+        end
+    end
+    return false
 end
 
-local function handleTap(x, y)
-    local hit = rayFrom(x, y)
-    if not hit then
-        say("Nothing under the cursor.")
-        return
+-- // aim assist ----------------------------------------------
+-- A sloppy tap usually misses by a few dozen pixels. If the ray
+-- lands on scenery, take the nearest item inside the tap cone.
+local function nearestInCone(x, y, radius)
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+
+    local best, bestScore
+    local seen = 0
+    local camPos = cam.CFrame.Position
+    local look = cam.CFrame.LookVector
+
+    for _, container in ipairs({ Properties, PlayerModels, LogModels, Stores }) do
+        if container then
+            for _, d in ipairs(container:GetDescendants()) do
+                seen = seen + 1
+                if seen % 300 == 0 then task.wait() end
+                if d:IsA("Model") and isItemHost(d) then
+                    local p = partOf(d)
+                    if p and p.Parent then
+                        local offset = p.Position - camPos
+                        if offset:Dot(look) > 0 and offset.Magnitude < 220 then
+                            local sp, onScreen = cam:WorldToViewportPoint(p.Position)
+                            if onScreen and sp.Z > 0 then
+                                local px = (sp.X - x) ^ 2 + (sp.Y - y) ^ 2
+                                local d2 = math.sqrt(px)
+                                if d2 <= radius and (not bestScore or d2 < bestScore) then
+                                    best, bestScore = d, d2
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end
 
-    local host = pickableFrom(hit)
+    return best, bestScore
+end
+
+-- // the tap -------------------------------------------------
+local function tryPickAt(x, y)
+    if not picking then return end
+    if overUI(x, y) then return end
+
+    local hit = rayFrom(x, y)
+    local host = hit and pickableFrom(hit) or nil
+
     if not host then
-        say("That isn't a movable item.")
+        local assisted = nearestInCone(x, y, 90)
+        if assisted then
+            host = assisted
+            lastDiag = "aim assist"
+        else
+            lastDiag = hit and ("hit " .. tostring(hit.Instance.Name)) or "miss"
+            sayFail("Nothing pickable there (" .. lastDiag .. ").")
+            return
+        end
+    else
+        lastDiag = "direct"
+    end
+
+    if not host or not host.Parent then
+        sayFail("That isn't a movable item.")
         return
     end
 
@@ -1672,37 +1840,86 @@ local function handleTap(x, y)
     say("Marked " .. (boxNameOf(host) or host.Name) .. " — tap again to haul.")
 end
 
+onPress(pickBtn, function()
+    setPick(not picking)
+end)
+
+onPress(reopen, function()
+    if picking then
+        setPick(false)
+        say("Pick cancelled.")
+    else
+        panel.Visible = true
+        reopen.Visible = false
+    end
+end)
+
+onPress(nearestBtn, function()
+    if not getPlot() then
+        sayFail("No plot owned.")
+        return
+    end
+
+    local host, dist = nearestPickable(40)
+    if not host then
+        sayFail("No item within 40 studs.")
+        return
+    end
+
+    local label = boxNameOf(host) or host.Name
+    say(("Hauling nearest %s (%.0f studs)..."):format(label, dist))
+    enqueue(function()
+        if snapHome(host) then
+            say("Delivered " .. label .. ".")
+        else
+            sayFail("Couldn't move " .. label .. ".")
+        end
+    end)
+end)
+
+-- // input ---------------------------------------------------
+-- TouchTapInWorld is the mobile-correct signal: it fires only for
+-- taps that land in the 3D world and tells us if the UI took it.
+pcall(function()
+    UIS.TouchTapInWorld:Connect(function(pos, processedByUI)
+        if not picking or processedByUI then return end
+        tryPickAt(pos.X, pos.Y)
+    end)
+end)
+
+-- real mouse, for emulators forwarding mouse events
 UIS.InputBegan:Connect(function(input, processed)
     local t = input.UserInputType
 
-    if t == Enum.UserInputType.Touch then
-        touches[input] = true
-        if picking and touchCount() >= 2 then
-            touches = {}
-            setPick(false)
-            say("Pick cancelled.")
-            return
-        end
+    if t == Enum.UserInputType.MouseButton2 and picking then
+        setPick(false)
+        say("Pick cancelled.")
+        return
     end
 
     if not picking then return end
-
-    if t == Enum.UserInputType.MouseButton2 then
-        setPick(false)
-        return
+    if t ~= Enum.UserInputType.MouseButton1 then return end
+    if processed and not overUI(input.Position.X, input.Position.Y) then
+        -- still try; mobile marks world taps processed
     end
 
-    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then
-        return
-    end
-    if processed then return end
-
-    handleTap(input.Position.X, input.Position.Y)
+    task.delay(0.02, function()
+        tryPickAt(input.Position.X, input.Position.Y)
+    end)
 end)
 
-UIS.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.Touch then
-        touches[input] = nil
+-- two-finger cancel (fingers must land close together)
+local lastTouchAt = 0
+UIS.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.Touch then return end
+    if not picking then return end
+    local now = os.clock()
+    if now - lastTouchAt < 0.25 then
+        setPick(false)
+        say("Pick cancelled.")
+        lastTouchAt = 0
+    else
+        lastTouchAt = now
     end
 end)
 
@@ -1714,13 +1931,13 @@ local function stopRun()
     say("Stopped.")
 end
 
-buyBtn.MouseButton1Click:Connect(function()
+onPress(buyBtn, function()
     if State.running then
         stopRun()
         return
     end
     if not State.item then
-        say("Pick an item first.")
+        sayFail("Pick an item first.")
         return
     end
 
@@ -1743,7 +1960,7 @@ buyBtn.MouseButton1Click:Connect(function()
                     task.wait(0.8)
                     local price = priceOf(State.item)
                     if price and money() < price then
-                        say("Out of money — stopping.")
+                        sayFail("Out of money — stopping.")
                         State.running = false
                     end
                 else
@@ -1759,8 +1976,7 @@ buyBtn.MouseButton1Click:Connect(function()
         if ok then
             say("Done · " .. VERSION)
         else
-            say("Error: " .. tostring(err))
-            warn("[LT2Haul] " .. tostring(err))
+            sayFail("Error: " .. tostring(err))
         end
 
         lastSig = nil
@@ -1768,21 +1984,16 @@ buyBtn.MouseButton1Click:Connect(function()
     end)
 end)
 
-fetchBtn.MouseButton1Click:Connect(grabSelected)
-grabBtn.MouseButton1Click:Connect(grabLoose)
+onPress(fetchBtn, grabSelected)
+onPress(grabBtn, grabLoose)
 
 amountBox.FocusLost:Connect(function()
     amountBox.Text = tostring(math.clamp(tonumber(amountBox.Text) or 1, 1, 50))
 end)
 
-miniBtn.MouseButton1Click:Connect(function()
+onPress(miniBtn, function()
     panel.Visible = false
     reopen.Visible = true
-end)
-
-reopen.MouseButton1Click:Connect(function()
-    panel.Visible = true
-    reopen.Visible = false
 end)
 
 search:GetPropertyChangedSignal("Text"):Connect(refreshList)
@@ -1815,15 +2026,19 @@ UIS.InputChanged:Connect(function(input)
     )
 end)
 
--- // hotkeys (keymapped / physical keyboard) ------------------
+-- // hotkeys -------------------------------------------------
 UIS.InputBegan:Connect(function(input, processed)
     if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
-    if processed then return end
     if UIS:GetFocusedTextBox() then return end
 
     local k = input.KeyCode
     if k == Enum.KeyCode.P then
         setPick(not picking)
+    elseif k == Enum.KeyCode.G then
+        if not picking then
+            local host = nearestPickable(40)
+            if host then enqueue(function() haulPicked(host) end) end
+        end
     elseif k == Enum.KeyCode.X then
         if State.running then
             stopRun()
@@ -1846,11 +2061,12 @@ local function destroy()
     State.autoHaul = false
     if picking then setPick(false) end
     pcall(function() if hl then hl:Destroy() end end)
+    pcall(function() if selBox then selBox:Destroy() end end)
     pcall(function() gui:Destroy() end)
     getgenv().LT2Haul = nil
 end
 
-closeBtn.MouseButton1Click:Connect(destroy)
+onPress(closeBtn, destroy)
 getgenv().LT2Haul = { destroy = destroy }
 
 local rebuildQueued = false
