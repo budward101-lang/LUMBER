@@ -1,25 +1,30 @@
 --[[============================================================
-  LT2 · AUTO BUY & HAUL  v7.0
+  LT2 · AUTO BUY & HAUL  v7.1-mumu
   ------------------------------------------------------------
-  v7.0
-  • PICK ON SCREEN: click any item in the world and it gets
-    hauled to your plot. Hovering highlights it first.
-  • snapHome now walks the character to the item before the drag
-    starts, because the server refuses a drag that begins out of
-    carry range.
-  • snapHome verifies arrival by distance and re-runs the last
-    leg once if the server pushed the part back.
-  • Click-to-pick reports ownership refusal instead of silently
-    leaving the item where it was.
-  ------------------------------------------------------------
-  v6.x fixes still in: drag boolean, ownership polling,
-  RenderStepped write hold, drag release, staged hops, the
-  say()/partsOf() forward-reference bugs.
-  ------------------------------------------------------------
+  Android / emulator build (MuMu Player, LDPlayer, Delta, Codex).
+
+  v7.1-mumu
+  • Touch input: tap-to-pick works with Touch and MouseButton1,
+    so both native touch and MuMu mouse-mapping are supported.
+  • Two-tap pick: first tap marks and highlights the item, a
+    second tap on the same item hauls it. Two-finger tap cancels.
+  • Panel auto-scales to the viewport, anchors mid-left clear of
+    the thumbstick, and the header drags with touch.
+  • Touch-sized rows/buttons, wider scrollbar, IgnoreGuiInset.
+  • Hotkeys P / X / "-" for keymapped setups, ignored while the
+    search box has focus.
+  • findStoreItem yields so the emulator CPU isn't pinned.
+
+  v7.0 still in: pick-on-screen, approach-before-drag,
+  arrival verification with one re-run of the last leg,
+  ownership refusal reporting.
+  v6.x still in: drag boolean, ownership polling, RenderStepped
+  write hold, drag release, staged hops, say()/partsOf() order.
+
   You must own a plot. X stops everything, "-" minimizes.
 ============================================================]]
 
-local VERSION = "v7.0"
+local VERSION = "v7.1-mumu"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -32,6 +37,8 @@ local RS      = game:GetService("ReplicatedStorage")
 local RunSvc  = game:GetService("RunService")
 local UIS     = game:GetService("UserInputService")
 local player  = Players.LocalPlayer
+
+local IS_TOUCH = UIS.TouchEnabled
 
 -- // remotes -------------------------------------------------
 local function child(parent, names)
@@ -501,7 +508,10 @@ local function findStoreItem(name)
     if hit then return hit end
 
     local best, bestScore = nil, 0
+    local seen = 0
     for _, obj in ipairs(workspace:GetDescendants()) do
+        seen = seen + 1
+        if seen % 500 == 0 then task.wait() end
         local cand = resolve(obj)
         if cand and partOf(cand) then
             local s = score(obj, name)
@@ -1055,7 +1065,7 @@ local function grabLoose()
     end
 end
 
--- // click to pick --------------------------------------------
+-- // click / tap to pick --------------------------------------
 local function haulPicked(host)
     if not host or not host.Parent then
         say("It vanished before it moved.")
@@ -1105,16 +1115,28 @@ watch(LogModels)
 local gui = Instance.new("ScreenGui")
 gui.Name = "LT2Haul"
 gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 100
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
 local parented = false
 pcall(function()
-    local h = (gethui and gethui()) or game:GetService("CoreGui")
-    gui.Parent = h
-    parented = true
+    local h = (gethui and gethui()) or nil
+    if h then
+        gui.Parent = h
+        parented = true
+    end
 end)
 if not parented then
-    pcall(function() gui.Parent = player:WaitForChild("PlayerGui", 10) end)
+    pcall(function()
+        gui.Parent = player:WaitForChild("PlayerGui", 10)
+        parented = gui.Parent ~= nil
+    end)
+end
+if not parented then
+    pcall(function()
+        gui.Parent = game:GetService("CoreGui")
+    end)
 end
 
 local function mk(class, props, parent)
@@ -1124,22 +1146,24 @@ local function mk(class, props, parent)
     return obj
 end
 
+-- mobile-sized reopen chip
 local reopen = mk("TextButton", {
-    Size = UDim2.fromOffset(96, 22),
-    Position = UDim2.fromOffset(12, 12),
+    Size = UDim2.fromOffset(140, 36),
+    Position = UDim2.fromOffset(10, 10),
     BackgroundColor3 = Color3.fromRGB(24, 26, 29),
     BorderSizePixel = 0,
     Text = "LT2 HAUL " .. VERSION,
     Font = Enum.Font.GothamBold,
-    TextSize = 11,
+    TextSize = 12,
     TextColor3 = Color3.fromRGB(190, 255, 200),
     Visible = false,
 }, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 5) }, reopen)
+mk("UICorner", { CornerRadius = UDim.new(0, 7) }, reopen)
 
 local panel = mk("Frame", {
-    Size = UDim2.fromOffset(300, 582),
-    Position = UDim2.new(0, 12, 0.5, -291),
+    Size = UDim2.fromOffset(320, 652),
+    AnchorPoint = Vector2.new(0, 0.5),
+    Position = UDim2.new(0, 8, 0.5, 0),
     BackgroundColor3 = Color3.fromRGB(16, 17, 19),
     BorderSizePixel = 0,
     Active = true,
@@ -1147,15 +1171,28 @@ local panel = mk("Frame", {
 mk("UICorner", { CornerRadius = UDim.new(0, 8) }, panel)
 mk("UIStroke", { Color = Color3.fromRGB(52, 54, 58), Thickness = 1 }, panel)
 
+local uiScale = mk("UIScale", { Scale = 1 }, panel)
+
+local function fitScale()
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    local s = math.min(vp.Y / 700, vp.X / 380)
+    uiScale.Scale = math.clamp(s, 0.45, 1.05)
+end
+fitScale()
+if workspace.CurrentCamera then
+    workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(fitScale)
+end
+
 local header = mk("Frame", {
-    Size = UDim2.new(1, 0, 0, 34),
+    Size = UDim2.new(1, 0, 0, 36),
     BackgroundColor3 = Color3.fromRGB(24, 26, 29),
     BorderSizePixel = 0,
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 8) }, header)
 
 mk("TextLabel", {
-    Size = UDim2.new(1, -124, 1, 0),
+    Size = UDim2.new(1, -140, 1, 0),
     Position = UDim2.fromOffset(10, 0),
     BackgroundTransparency = 1,
     Text = "LT2 · BUY & HAUL " .. VERSION,
@@ -1167,8 +1204,8 @@ mk("TextLabel", {
 }, header)
 
 local moneyLbl = mk("TextLabel", {
-    Size = UDim2.fromOffset(48, 34),
-    Position = UDim2.new(1, -112, 0, 0),
+    Size = UDim2.fromOffset(52, 36),
+    Position = UDim2.new(1, -132, 0, 0),
     BackgroundTransparency = 1,
     Text = "$0",
     Font = Enum.Font.GothamBold,
@@ -1178,49 +1215,49 @@ local moneyLbl = mk("TextLabel", {
 }, header)
 
 local miniBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(26, 26),
-    Position = UDim2.new(1, -62, 0, 4),
+    Size = UDim2.fromOffset(34, 30),
+    Position = UDim2.new(1, -78, 0, 3),
     BackgroundColor3 = Color3.fromRGB(44, 46, 50),
     BorderSizePixel = 0,
     Text = "-",
     Font = Enum.Font.GothamBold,
-    TextSize = 14,
+    TextSize = 16,
     TextColor3 = Color3.fromRGB(210, 212, 215),
 }, header)
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, miniBtn)
 
 local closeBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(28, 26),
-    Position = UDim2.new(1, -34, 0, 4),
+    Size = UDim2.fromOffset(38, 30),
+    Position = UDim2.new(1, -40, 0, 3),
     BackgroundColor3 = Color3.fromRGB(60, 30, 30),
     BorderSizePixel = 0,
     Text = "X",
     Font = Enum.Font.GothamBold,
-    TextSize = 12,
+    TextSize = 13,
     TextColor3 = Color3.fromRGB(255, 200, 200),
 }, header)
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, closeBtn)
 
 local search = mk("TextBox", {
-    Size = UDim2.new(1, -20, 0, 26),
-    Position = UDim2.fromOffset(10, 42),
+    Size = UDim2.new(1, -20, 0, 32),
+    Position = UDim2.fromOffset(10, 44),
     BackgroundColor3 = Color3.fromRGB(26, 28, 31),
     BorderSizePixel = 0,
     PlaceholderText = "Search items on the shelves...",
     Text = "",
     Font = Enum.Font.Gotham,
-    TextSize = 12,
+    TextSize = 13,
     TextColor3 = Color3.fromRGB(230, 230, 230),
     ClearTextOnFocus = false,
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, search)
 
 local list = mk("ScrollingFrame", {
-    Size = UDim2.new(1, -20, 0, 210),
-    Position = UDim2.fromOffset(10, 74),
+    Size = UDim2.new(1, -20, 0, 214),
+    Position = UDim2.fromOffset(10, 82),
     BackgroundColor3 = Color3.fromRGB(21, 22, 25),
     BorderSizePixel = 0,
-    ScrollBarThickness = 4,
+    ScrollBarThickness = 8,
     ScrollingDirection = Enum.ScrollingDirection.Y,
     CanvasSize = UDim2.new(),
 }, panel)
@@ -1232,7 +1269,7 @@ local emptyLbl = mk("TextLabel", {
     BackgroundTransparency = 1,
     Text = "",
     Font = Enum.Font.Gotham,
-    TextSize = 11,
+    TextSize = 12,
     TextColor3 = Color3.fromRGB(120, 122, 126),
     TextWrapped = true,
     Visible = false,
@@ -1240,7 +1277,7 @@ local emptyLbl = mk("TextLabel", {
 
 local diag = mk("TextLabel", {
     Size = UDim2.new(1, -20, 0, 14),
-    Position = UDim2.fromOffset(10, 286),
+    Position = UDim2.fromOffset(10, 300),
     BackgroundTransparency = 1,
     Text = "",
     Font = Enum.Font.Gotham,
@@ -1251,20 +1288,21 @@ local diag = mk("TextLabel", {
 
 local selLbl = mk("TextLabel", {
     Size = UDim2.new(1, -20, 0, 18),
-    Position = UDim2.fromOffset(10, 300),
+    Position = UDim2.fromOffset(10, 316),
     BackgroundTransparency = 1,
     Text = "Selected: none",
     Font = Enum.Font.GothamMedium,
     TextSize = 11,
     TextColor3 = Color3.fromRGB(180, 200, 255),
     TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
 }, panel)
 
 -- // rows ----------------------------------------------------
 local rows = {}
 local rowCount = 0
 
-local ROW_H = 26
+local ROW_H = 34
 local ROW_BG      = Color3.fromRGB(30, 32, 35)
 local ROW_BG_HOV  = Color3.fromRGB(38, 41, 45)
 local ROW_BG_SEL  = Color3.fromRGB(38, 66, 46)
@@ -1273,12 +1311,12 @@ local refreshList
 
 local function makeRow(name)
     local btn = mk("TextButton", {
-        Size = UDim2.new(1, -8, 0, ROW_H - 2),
+        Size = UDim2.new(1, -8, 0, ROW_H - 4),
         BackgroundColor3 = ROW_BG,
         BorderSizePixel = 0,
         Text = "  " .. name,
         Font = Enum.Font.Gotham,
-        TextSize = 11,
+        TextSize = 12,
         TextColor3 = Color3.fromRGB(215, 216, 219),
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
@@ -1407,13 +1445,13 @@ end
 
 -- // controls ------------------------------------------------
 local amountBox = mk("TextBox", {
-    Size = UDim2.fromOffset(46, 26),
-    Position = UDim2.fromOffset(10, 322),
+    Size = UDim2.fromOffset(46, 32),
+    Position = UDim2.fromOffset(10, 338),
     BackgroundColor3 = Color3.fromRGB(26, 28, 31),
     BorderSizePixel = 0,
     Text = "1",
     Font = Enum.Font.GothamBold,
-    TextSize = 12,
+    TextSize = 13,
     TextColor3 = Color3.fromRGB(235, 235, 235),
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 6) }, amountBox)
@@ -1422,7 +1460,7 @@ local function toggle(label, key, pos, default, width)
     State[key] = default and true or false
 
     local btn = mk("TextButton", {
-        Size = UDim2.fromOffset(width or 94, 26),
+        Size = UDim2.fromOffset(width or 100, 32),
         Position = pos,
         BorderSizePixel = 0,
         Text = label,
@@ -1450,12 +1488,12 @@ local function toggle(label, key, pos, default, width)
     return btn
 end
 
-toggle("LOOP BUY", "loopBuy", UDim2.fromOffset(64, 322), false)
-toggle("UNBOX", "unbox", UDim2.fromOffset(164, 322), true)
+toggle("LOOP BUY", "loopBuy", UDim2.fromOffset(62, 338), false, 100)
+toggle("UNBOX", "unbox", UDim2.fromOffset(168, 338), true, 122)
 
 local refreshBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(94, 26),
-    Position = UDim2.fromOffset(10, 354),
+    Size = UDim2.fromOffset(100, 32),
+    Position = UDim2.fromOffset(10, 374),
     BackgroundColor3 = Color3.fromRGB(32, 34, 37),
     BorderSizePixel = 0,
     Text = "REFRESH",
@@ -1471,23 +1509,23 @@ refreshBtn.MouseButton1Click:Connect(function()
     refreshList()
 end)
 
-toggle("AFFORDABLE", "affordable", UDim2.fromOffset(164, 354), true)
+toggle("AFFORDABLE", "affordable", UDim2.fromOffset(168, 374), true, 122)
 
 local buyBtn = mk("TextButton", {
-    Size = UDim2.new(1, -20, 0, 34),
-    Position = UDim2.fromOffset(10, 388),
+    Size = UDim2.new(1, -20, 0, 40),
+    Position = UDim2.fromOffset(10, 412),
     BackgroundColor3 = Color3.fromRGB(45, 120, 66),
     BorderSizePixel = 0,
     Text = "BUY & HAUL TO PLOT",
     Font = Enum.Font.GothamBold,
-    TextSize = 12,
+    TextSize = 13,
     TextColor3 = Color3.fromRGB(240, 255, 242),
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 7) }, buyBtn)
 
 local fetchBtn = mk("TextButton", {
-    Size = UDim2.new(1, -20, 0, 30),
-    Position = UDim2.fromOffset(10, 426),
+    Size = UDim2.new(1, -20, 0, 34),
+    Position = UDim2.fromOffset(10, 456),
     BackgroundColor3 = Color3.fromRGB(72, 58, 32),
     BorderSizePixel = 0,
     Text = "GRAB SELECTED → PLOT  (no pay)",
@@ -1498,8 +1536,8 @@ local fetchBtn = mk("TextButton", {
 mk("UICorner", { CornerRadius = UDim.new(0, 7) }, fetchBtn)
 
 local grabBtn = mk("TextButton", {
-    Size = UDim2.new(1, -20, 0, 30),
-    Position = UDim2.fromOffset(10, 460),
+    Size = UDim2.new(1, -20, 0, 34),
+    Position = UDim2.fromOffset(10, 494),
     BackgroundColor3 = Color3.fromRGB(36, 62, 96),
     BorderSizePixel = 0,
     Text = "GRAB ALL LOOSE → PLOT",
@@ -1509,23 +1547,35 @@ local grabBtn = mk("TextButton", {
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 7) }, grabBtn)
 
-toggle("AUTO HAUL", "autoHaul", UDim2.fromOffset(10, 494), false)
+toggle("AUTO HAUL", "autoHaul", UDim2.fromOffset(10, 532), false, 140)
 
 local pickBtn = mk("TextButton", {
-    Size = UDim2.new(1, -20, 0, 30),
-    Position = UDim2.fromOffset(10, 522),
+    Size = UDim2.new(1, -20, 0, 36),
+    Position = UDim2.fromOffset(10, 568),
     BackgroundColor3 = Color3.fromRGB(44, 44, 78),
     BorderSizePixel = 0,
     Text = "PICK ON SCREEN → PLOT",
     Font = Enum.Font.GothamBold,
-    TextSize = 11,
+    TextSize = 12,
     TextColor3 = Color3.fromRGB(215, 220, 255),
 }, panel)
 mk("UICorner", { CornerRadius = UDim.new(0, 7) }, pickBtn)
 
+mk("TextLabel", {
+    Size = UDim2.new(1, -20, 0, 14),
+    Position = UDim2.fromOffset(10, 606),
+    BackgroundTransparency = 1,
+    Text = "tap item = mark · tap again = haul · two-finger tap = cancel",
+    Font = Enum.Font.Gotham,
+    TextSize = 9,
+    TextColor3 = Color3.fromRGB(120, 124, 132),
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+}, panel)
+
 status = mk("TextLabel", {
-    Size = UDim2.new(1, -20, 0, 20),
-    Position = UDim2.fromOffset(10, 556),
+    Size = UDim2.new(1, -20, 0, 18),
+    Position = UDim2.fromOffset(10, 624),
     BackgroundTransparency = 1,
     Text = "Idle · " .. VERSION,
     Font = Enum.Font.Gotham,
@@ -1536,14 +1586,33 @@ status = mk("TextLabel", {
 }, panel)
 
 -- // pick mode ------------------------------------------------
-local box = Instance.new("SelectionBox")
-box.LineThickness = 0.03
-box.Color3 = Color3.fromRGB(120, 255, 160)
-box.SurfaceTransparency = 1
-box.Visible = false
-box.Parent = gui
+local hl
+pcall(function()
+    hl = Instance.new("Highlight")
+    hl.FillColor = Color3.fromRGB(120, 255, 160)
+    hl.FillTransparency = 0.72
+    hl.OutlineColor = Color3.fromRGB(120, 255, 160)
+    hl.OutlineTransparency = 0.1
+    pcall(function() hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop end)
+    hl.Parent = gui
+end)
 
 local picking = false
+local pickedHost = nil
+
+local function clearMark()
+    pickedHost = nil
+    if hl then
+        hl.Adornee = nil
+    end
+end
+
+local function mark(host)
+    pickedHost = host
+    if hl then
+        hl.Adornee = host
+    end
+end
 
 local function setPick(on)
     picking = on
@@ -1552,10 +1621,9 @@ local function setPick(on)
         and Color3.fromRGB(120, 70, 30)
         or Color3.fromRGB(44, 44, 78)
     if on then
-        say("Click an item to haul it home. Right-click cancels.")
+        say("Tap an item to mark it. Tap it again to haul.")
     else
-        box.Visible = false
-        box.Adornee = nil
+        clearMark()
     end
 end
 
@@ -1574,17 +1642,15 @@ local function rayFrom(x, y)
     return workspace:Raycast(ray.Origin, ray.Direction * 1200, params)
 end
 
-UIS.InputBegan:Connect(function(input, processed)
-    if not picking then return end
+local touches = {}
+local function touchCount()
+    local n = 0
+    for _ in pairs(touches) do n = n + 1 end
+    return n
+end
 
-    if input.UserInputType == Enum.UserInputType.MouseButton2 then
-        setPick(false)
-        return
-    end
-    if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
-    if processed then return end
-
-    local hit = rayFrom(input.Position.X, input.Position.Y)
+local function handleTap(x, y)
+    local hit = rayFrom(x, y)
     if not hit then
         say("Nothing under the cursor.")
         return
@@ -1596,27 +1662,47 @@ UIS.InputBegan:Connect(function(input, processed)
         return
     end
 
-    setPick(false)
-    enqueue(function() haulPicked(host) end)
+    if pickedHost and pickedHost == host and host.Parent then
+        setPick(false)
+        enqueue(function() haulPicked(host) end)
+        return
+    end
+
+    mark(host)
+    say("Marked " .. (boxNameOf(host) or host.Name) .. " — tap again to haul.")
+end
+
+UIS.InputBegan:Connect(function(input, processed)
+    local t = input.UserInputType
+
+    if t == Enum.UserInputType.Touch then
+        touches[input] = true
+        if picking and touchCount() >= 2 then
+            touches = {}
+            setPick(false)
+            say("Pick cancelled.")
+            return
+        end
+    end
+
+    if not picking then return end
+
+    if t == Enum.UserInputType.MouseButton2 then
+        setPick(false)
+        return
+    end
+
+    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then
+        return
+    end
+    if processed then return end
+
+    handleTap(input.Position.X, input.Position.Y)
 end)
 
-task.spawn(function()
-    while gui.Parent do
-        task.wait(0.05)
-        if picking then
-            local loc = UIS:GetMouseLocation()
-            local hit = rayFrom(loc.X, loc.Y)
-            local host = hit and pickableFrom(hit) or nil
-            if host then
-                box.Parent = host
-                box.Adornee = host
-                box.Visible = true
-                selLbl.Text = "Pick: " .. (boxNameOf(host) or host.Name)
-            else
-                box.Visible = false
-                selLbl.Text = "Pick: —"
-            end
-        end
+UIS.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.Touch then
+        touches[input] = nil
     end
 end)
 
@@ -1701,6 +1787,56 @@ end)
 
 search:GetPropertyChangedSignal("Text"):Connect(refreshList)
 
+-- // header drag (touch + mouse) ------------------------------
+local dragging, dragStart, startPos
+header.InputBegan:Connect(function(input)
+    local t = input.UserInputType
+    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then return end
+    dragging = true
+    dragStart = input.Position
+    startPos = panel.Position
+    input.Changed:Connect(function()
+        if input.UserInputState == Enum.UserInputState.End then
+            dragging = false
+        end
+    end)
+end)
+
+UIS.InputChanged:Connect(function(input)
+    if not dragging then return end
+    local t = input.UserInputType
+    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseMovement then return end
+    local d = input.Position - dragStart
+    panel.Position = UDim2.new(
+        startPos.X.Scale,
+        startPos.X.Offset + d.X,
+        startPos.Y.Scale,
+        startPos.Y.Offset + d.Y
+    )
+end)
+
+-- // hotkeys (keymapped / physical keyboard) ------------------
+UIS.InputBegan:Connect(function(input, processed)
+    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+    if processed then return end
+    if UIS:GetFocusedTextBox() then return end
+
+    local k = input.KeyCode
+    if k == Enum.KeyCode.P then
+        setPick(not picking)
+    elseif k == Enum.KeyCode.X then
+        if State.running then
+            stopRun()
+        else
+            panel.Visible = false
+            reopen.Visible = true
+        end
+    elseif k == Enum.KeyCode.Minus then
+        panel.Visible = not panel.Visible
+        reopen.Visible = not panel.Visible
+    end
+end)
+
 rebuildIndex()
 refreshList()
 print("[LT2Haul] ready " .. VERSION)
@@ -1709,7 +1845,7 @@ local function destroy()
     State.running = false
     State.autoHaul = false
     if picking then setPick(false) end
-    pcall(function() box:Destroy() end)
+    pcall(function() if hl then hl:Destroy() end end)
     pcall(function() gui:Destroy() end)
     getgenv().LT2Haul = nil
 end
