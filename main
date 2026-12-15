@@ -1,32 +1,24 @@
 --[[============================================================
-  LT2 · BUY & HAUL  v8.0
+  LT2 · BUY & HAUL  v9.0
   ------------------------------------------------------------
-  Android / emulator build.
+  Grab uses the game's real flow:
+      1. camera looks at the item
+      2. tap the item to select it
+      3. tap the Grab button in ItemDraggingGUI
+      4. cursor is held on the destination, so the game's own
+         dragger carries it and our pose writes just reinforce
+  Falls back to pickup verbs, then drag shapes, then ownership +
+  frame write if the GUI never appears.
 
-  Written for clients where the game's own drag is dead.
-
-  TARGETING (no pointer needed)
-    CYCLE / NEXT / TAKE  walk a distance-sorted list of nearby
-                         items, highlight one, take it.
-    CENTER               grab whatever is under the reticle.
-    NEAREST              grab the closest item outright.
-    PICK ON SCREEN       world taps, when the client delivers them.
-
-  CARRY
-    The transport method is discovered, not assumed: drag
-    argument shapes, then pickup verbs, then brute force
-    (ownership + frame write). Whatever the server honours is
-    kept for the session and reused.
-
-  DESTINATION
-    Your plot if one can be found, otherwise in front of you,
-    so a missing plot never blocks a haul.
-
-  KEYS  C cycle · N next · V take · B centre · T probe
-        P pick · X stop/minimise · - minimise
+  TARGETING  CYCLE / NEXT / TAKE walk a distance list.
+             CENTER grabs under the reticle. NEAREST grabs
+             the closest. PICK ON SCREEN uses world taps.
+  DESTINATION  your plot, else in front of you.
+  KEYS  C cycle · N next · V take · B centre · G nearest
+        T probe · P pick · X stop/minimise · - minimise
 ============================================================]]
 
-local VERSION = "v8.0"
+local VERSION = "v9.0"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -38,11 +30,9 @@ local RS      = game:GetService("ReplicatedStorage")
 local RunSvc  = game:GetService("RunService")
 local UIS     = game:GetService("UserInputService")
 local GuiSvc  = game:GetService("GuiService")
+local VIM     = game:GetService("VirtualInputManager")
 local player  = Players.LocalPlayer
 
---============================================================
--- config
---============================================================
 local CFG = {
     scanRange   = 70,
     scanCap     = 40,
@@ -54,7 +44,7 @@ local CFG = {
     standGap    = 4.5,
 }
 
-local VERBS = { "Pick up", "Pickup", "Grab", "Carry", "Take", "Hold" }
+local VERBS = { "Grab", "Pick up", "Pickup", "Carry", "Take", "Hold" }
 
 local SKIP = {
     baseplate = true, terrain = true, counter = true,
@@ -70,27 +60,14 @@ local NAME_KEYS = {
     "BoxItemName", "ItemName", "PurchasedBoxItemName", "DisplayName", "Item",
 }
 
---============================================================
--- state
---============================================================
 local State = {
-    item = nil,
-    unbox = true,
-    affordable = true,
-    loopBuy = false,
-    autoHaul = false,
-    running = false,
-    slot = 0,
-    method = nil,
-    sig = 1,
-    verb = nil,
+    item = nil, unbox = true, affordable = true, loopBuy = false,
+    autoHaul = false, running = false, slot = 0, method = nil,
+    sig = 1, verb = nil,
 }
 
 local queue, busy = {}, false
 
---============================================================
--- remotes
---============================================================
 local function firstChild(parent, names)
     if not parent then return nil end
     for _, n in ipairs(names) do
@@ -116,21 +93,14 @@ local Interact  = firstChild(Interaction, { "ClientInteracted", "ClientInteract"
 local PlayerChatted = firstChild(RS:FindFirstChild("NPCDialog"), { "PlayerChatted" })
 local ItemInfo      = firstChild(RS, { "ClientItemInfo", "ItemInfo" })
 
---============================================================
--- workspace roots
---============================================================
 local Stores       = workspace:FindFirstChild("Stores")
 local ShopItems    = Stores and Stores:FindFirstChild("ShopItems")
 local PlayerModels = workspace:FindFirstChild("PlayerModels")
 local LogModels    = workspace:FindFirstChild("LogModels")
-local Properties   = workspace:FindFirstChild("Properties")
 
 local RAY_EXCLUDE = Enum.RaycastFilterType.Exclude
     or Enum.RaycastFilterType.Blacklist
 
---============================================================
--- status
---============================================================
 local status
 local function say(t)
     if status then
@@ -147,9 +117,6 @@ local function fail(t)
     warn("[LT2Haul] " .. t)
 end
 
---============================================================
--- instance helpers
---============================================================
 local partCache = setmetatable({}, { __mode = "k" })
 local nameCache = setmetatable({}, { __mode = "k" })
 
@@ -157,10 +124,8 @@ local function partOf(o)
     if not o then return nil end
     if o:IsA("BasePart") then return o end
     if not o:IsA("Model") then return nil end
-
     local hit = partCache[o]
     if hit ~= nil then return hit or nil end
-
     local found = o.PrimaryPart
         or o:FindFirstChild("WoodSection")
         or o:FindFirstChildWhichIsA("BasePart", true)
@@ -218,7 +183,6 @@ end
 local function nameOf(o)
     local hit = nameCache[o]
     if hit ~= nil then return hit or nil end
-
     local out
     for _, k in ipairs(NAME_KEYS) do
         local v = o:FindFirstChild(k)
@@ -238,14 +202,10 @@ local function nameOf(o)
             end
         end
     end
-
     nameCache[o] = out or false
     return out
 end
 
---============================================================
--- character helpers
---============================================================
 local function rootOf()
     local c = player.Character
     return c and c:FindFirstChild("HumanoidRootPart") or nil
@@ -264,7 +224,112 @@ local function money()
 end
 
 --============================================================
--- ownership
+-- raw input
+--============================================================
+local function vimMove(vp)
+    if not vp then return end
+    pcall(function() VIM:SendMousePosition(vp.X, vp.Y) end)
+    pcall(function() VIM:SendMouseMoveEvent(vp.X, vp.Y, game) end)
+end
+
+local function vimClick(vp)
+    if not vp then return false end
+    vimMove(vp)
+    task.wait(0.03)
+    pcall(function() VIM:SendMouseButtonEvent(vp.X, vp.Y, 0, true, game, 1) end)
+    task.wait(0.05)
+    pcall(function() VIM:SendMouseButtonEvent(vp.X, vp.Y, 0, false, game, 1) end)
+    return true
+end
+
+local function screenOf(worldPos)
+    local cam = workspace.CurrentCamera
+    if not cam or not worldPos then return nil end
+    local vp, on = cam:WorldToViewportPoint(worldPos)
+    if not on then return nil end
+    return vp
+end
+
+--============================================================
+-- the game's own grab button
+--============================================================
+local function grabButton()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+
+    local gui = pg:FindFirstChild("ItemDraggingGUI")
+    if gui then
+        local canDrag = gui:FindFirstChild("CanDrag", true)
+        if canDrag then
+            local b = canDrag:FindFirstChild("PlatformButton", true)
+            if b and b:IsA("GuiButton") and b.Visible then return b end
+            if canDrag:IsA("GuiButton") and canDrag.Visible then return canDrag end
+        end
+    end
+
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Visible then
+            local t = d.Name:lower()
+            if t:find("grab", 1, true) or t:find("drag", 1, true) then
+                return d
+            end
+        end
+    end
+    return nil
+end
+
+local function clickGuiButton(b)
+    if not b then return false end
+    local ap, as = b.AbsolutePosition, b.AbsoluteSize
+    if as.X <= 0 or as.Y <= 0 then return false end
+    return vimClick(ap + as * 0.5)
+end
+
+local function selectItem(p)
+    local cam = workspace.CurrentCamera
+    if not cam or not p then return false end
+    pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, p.Position) end)
+    task.wait(0.05)
+    local vp = screenOf(p.Position)
+    if not vp then return false end
+    return vimClick(vp)
+end
+
+local function lastInteraction(host)
+    return host and host:FindFirstChild("LastInteraction", true) or nil
+end
+
+local function grabViaGui(host)
+    local p = partOf(host)
+    if not p then return false end
+
+    selectItem(p)
+    task.wait(0.12)
+
+    local btn = grabButton()
+    if not btn then return false end
+
+    local last = lastInteraction(host)
+    local before = last and last.Value
+
+    clickGuiButton(btn)
+    task.wait(0.1)
+
+    if not last then
+        task.wait(0.2)
+        return true
+    end
+
+    local deadline = os.clock() + 1.2
+    while os.clock() < deadline do
+        if last.Value ~= before then return true end
+        task.wait(0.05)
+    end
+    return last.Value ~= before
+end
+
+--============================================================
+-- ownership fallbacks
 --============================================================
 local function requestOwn(p)
     if not p or not p.Parent then return end
@@ -298,7 +363,7 @@ local function release(host)
 end
 
 --============================================================
--- item detection
+-- detection
 --============================================================
 local function inContainer(host)
     local n = host
@@ -322,18 +387,15 @@ local function looksLikeItem(host)
     return inContainer(host) and partOf(host) ~= nil
 end
 
--- walk up from a part to the item it belongs to
 local function itemFrom(inst)
     if not inst then return nil end
     if player.Character and inst:IsDescendantOf(player.Character) then return nil end
-
     local n = inst
     for _ = 1, 8 do
         if not n or n == workspace then break end
         if looksLikeItem(n) then return n end
         n = n.Parent
     end
-
     if inst:IsA("BasePart")
         and not SKIP[inst.Name:lower()]
         and inst.Size.Magnitude < 60 then
@@ -347,7 +409,7 @@ local function itemFromHit(hit)
 end
 
 --============================================================
--- name matching
+-- names
 --============================================================
 local function norm(s)
     return (tostring(s):lower():gsub("[%s_%-%./]", ""))
@@ -356,7 +418,6 @@ end
 local function score(o, target)
     local t = norm(target)
     if t == "" then return 0 end
-
     local n = nameOf(o)
     if n then
         local b = norm(n)
@@ -366,7 +427,6 @@ local function score(o, target)
             return 3
         end
     end
-
     local m = norm(o.Name)
     if m == t then return 2 end
     if #m >= 4 and #t >= 4
@@ -462,9 +522,7 @@ end
 local function lookup(name)
     local t = norm(name)
     if t == "" then return nil end
-
     if usable(index.exact[t]) then return index.exact[t] end
-
     if #t >= 4 then
         for _, e in ipairs(index.list) do
             if e.tok:find(t, 1, true) or t:find(e.tok, 1, true) then
@@ -472,7 +530,6 @@ local function lookup(name)
             end
         end
     end
-
     for w in name:lower():gmatch("[%a%d]+") do
         if #w >= 4 then
             local b = index.words[w]
@@ -489,7 +546,6 @@ end
 local function findStoreItem(name)
     local hit = lookup(name)
     if hit then return hit end
-
     local best, bestScore, seen = nil, 0, 0
     for _, o in ipairs(workspace:GetDescendants()) do
         seen = seen + 1
@@ -534,14 +590,10 @@ local function scanNearby(range)
     local root = rootOf()
     local out = {}
     if not root then return out end
-
-    local seenHosts = {}
-    local i = 0
-
+    local seenHosts, i = {}, 0
     for _, d in ipairs(workspace:GetDescendants()) do
         i = i + 1
         if i % 400 == 0 then task.wait() end
-
         if d:IsA("BasePart") and not d:IsDescendantOf(player.Character) then
             local skip = SKIP[d.Name:lower()] or d.Size.Magnitude > 60
             if not skip then
@@ -559,9 +611,7 @@ local function scanNearby(range)
             end
         end
     end
-
     table.sort(out, function(a, b) return a.dist < b.dist end)
-
     local trimmed = {}
     for k = 1, math.min(#out, CFG.scanCap) do trimmed[k] = out[k] end
     return trimmed
@@ -599,7 +649,6 @@ local function dropPoint()
         local z = ((math.floor(n / 6) % 6) - 3) * 7
         return CFrame.new(origin.Position + Vector3.new(x, 7, z)), true
     end
-
     local root = rootOf()
     if not root then return nil, false end
     return root.CFrame * CFrame.new(0, 1, -9), false
@@ -636,7 +685,11 @@ end
 
 local function beginCarry(p)
     if not p then return end
-    if State.method == "interact" then
+    local host = resolve(p)
+
+    if State.method == "gui" then
+        if grabViaGui(host) then return end
+    elseif State.method == "interact" then
         fireVerb(p.Parent, State.verb)
         task.wait(0.12)
     elseif State.method == "brute" then
@@ -666,6 +719,13 @@ local function probeMethod(host)
     say("Testing carry methods...")
     if not waitOwn(p, 2) then
         State.method = "brute"
+        return
+    end
+
+    if grabViaGui(host) then
+        State.method = "gui"
+        say("GUI grab works.")
+        if Drag then pcall(function() Drag:FireServer(p, false) end) end
         return
     end
 
@@ -735,6 +795,7 @@ local function writePose(host, cf, frames)
         end
         pose(host, cf)
         p.CFrame = cf
+        vimMove(screenOf(cf.Position))
     end)
 
     task.wait((frames or CFG.holdFrames) * CFG.holdStep)
@@ -743,6 +804,7 @@ local function writePose(host, cf, frames)
     if not host.Parent then return false end
     pose(host, cf)
     p.CFrame = cf
+    vimMove(screenOf(cf.Position))
     return true
 end
 
@@ -752,7 +814,6 @@ end
 local function haul(host)
     host = resolve(host)
     if not host then return false end
-
     local p = partOf(host)
     if not p then return false end
 
@@ -831,7 +892,6 @@ local function haulAndReport(host, label)
         fail("No character.")
         return
     end
-
     label = label or nameOf(host) or host.Name
     say("Hauling " .. label .. "...")
     enqueue(function()
@@ -843,9 +903,6 @@ local function haulAndReport(host, label)
     end)
 end
 
---============================================================
--- queue
---============================================================
 function enqueue(fn)
     queue[#queue + 1] = fn
     if busy then return end
@@ -858,6 +915,15 @@ function enqueue(fn)
         end
         busy = false
     end)
+end
+
+function itemOn(host, counter)
+    local p = partOf(host)
+    if not p then return false end
+    local flat = p.Position - counter.Position
+    flat = Vector3.new(flat.X, 0, flat.Z)
+    return flat.Magnitude < 10
+        and math.abs(p.Position.Y - counter.Position.Y) < 10
 end
 
 --============================================================
@@ -894,7 +960,6 @@ local function cashierAt(counter)
     if parent and parent:IsA("Model") and parent:FindFirstChild("Head") then
         return parent
     end
-
     local best, bd
     if Stores then
         for _, s in ipairs(Stores:GetChildren()) do
@@ -917,7 +982,6 @@ local function counterSpot(counter, cashier)
     dir = Vector3.new(dir.X, 0, dir.Z)
     if dir.Magnitude < 0.05 then dir = Vector3.new(0, 0, 1) end
     dir = dir.Unit
-
     local half = math.abs(dir.X) * counter.Size.X * 0.5
         + math.abs(dir.Z) * counter.Size.Z * 0.5
     local spot = counter.Position + dir * (half + 0.55)
@@ -928,11 +992,9 @@ local function counterSpot(counter, cashier)
     local hit = workspace:Raycast(
         spot + Vector3.new(0, 8, 0), Vector3.new(0, -26, 0), params)
     local y = hit and (hit.Position.Y + 3) or spot.Y
-
     local look = npc
         and Vector3.new(npc.Position.X, y, npc.Position.Z)
         or Vector3.new(counter.Position.X, y, counter.Position.Z)
-
     return CFrame.lookAt(Vector3.new(spot.X, y, spot.Z), look)
 end
 
@@ -952,7 +1014,6 @@ end
 
 local function sellTo(cashier, counter)
     if not PlayerChatted or not cashier then return nil end
-
     local got
     local conn
     if PlayerModels then
@@ -972,17 +1033,14 @@ local function sellTo(cashier, counter)
         say(("Confirming (%d/4)..."):format(attempt))
         standAtCounter(counter, cashier)
         task.wait(0.2)
-
         local pl = payloadFor(cashier)
         pcall(function() PlayerChatted:InvokeServer(pl, "ConfirmPurchase") end)
         task.wait(0.45)
         if got then break end
-
         pcall(function() PlayerChatted:InvokeServer(pl, "yes") end)
         task.wait(0.1)
         pcall(function() PlayerChatted:InvokeServer(pl, "Yes") end)
         task.wait(0.4)
-        if got then break end
     end
 
     if conn then conn:Disconnect() end
@@ -994,7 +1052,6 @@ local function buyOne(name)
         fail("No character.")
         return false
     end
-
     local price = priceOf(name)
     if price and money() < price then
         fail(("Can't afford %s ($%d)."):format(name, price))
@@ -1010,7 +1067,6 @@ local function buyOne(name)
             haulAndReport(loose, name)
             return true
         end
-
         say(name .. " out of stock — waiting...")
         for _ = 1, 240 do
             if not State.running then break end
@@ -1087,17 +1143,8 @@ local function buyOne(name)
     return true
 end
 
-function itemOn(host, counter)
-    local p = partOf(host)
-    if not p then return false end
-    local flat = p.Position - counter.Position
-    flat = Vector3.new(flat.X, 0, flat.Z)
-    return flat.Magnitude < 10
-        and math.abs(p.Position.Y - counter.Position.Y) < 10
-end
-
 --============================================================
--- grab actions
+-- grabs
 --============================================================
 local function grabSelected()
     if not State.item then
@@ -1129,21 +1176,16 @@ local function grabLoose()
             end
         end
     end
-
     if #targets == 0 then
         fail("Nothing loose.")
         return
     end
-
     say(("Hauling %d loose item(s)..."):format(#targets))
     for _, m in ipairs(targets) do
         enqueue(function() haul(m) end)
     end
 end
 
---============================================================
--- auto haul
---============================================================
 local function watch(c)
     if not c then return end
     c.ChildAdded:Connect(function(o)
@@ -1353,7 +1395,6 @@ local selLbl = mk("TextLabel", {
 
 local rows = {}
 local ROW_H = 34
-
 local refreshList
 
 local function row(name)
@@ -1393,9 +1434,7 @@ refreshList = function()
             if lookup(d) then
                 local pr = priceOf(d)
                 entries[#entries + 1] = {
-                    name = d,
-                    price = pr,
-                    short = pr ~= nil and pr > purse,
+                    name = d, price = pr, short = pr ~= nil and pr > purse,
                 }
             end
         end
@@ -1474,14 +1513,12 @@ local function toggle(label, key, pos, def, w)
         TextSize = 11,
     }, panel)
     mk("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
-
     local function paint()
         b.BackgroundColor3 = State[key]
             and Color3.fromRGB(38, 92, 54) or Color3.fromRGB(32, 34, 37)
         b.TextColor3 = State[key]
             and Color3.fromRGB(190, 255, 200) or Color3.fromRGB(200, 201, 204)
     end
-
     paint()
     onPress(b, function()
         State[key] = not State[key]
@@ -1645,7 +1682,6 @@ status = mk("TextLabel", {
     TextTruncate = Enum.TextTruncate.AtEnd,
 }, panel)
 
--- reticle
 local reticle = mk("Frame", {
     Size = UDim2.fromOffset(26, 26),
     AnchorPoint = Vector2.new(0.5, 0.5),
@@ -1662,11 +1698,11 @@ for _, s in ipairs({ UDim2.fromOffset(2, 26), UDim2.fromOffset(26, 2) }) do
         BackgroundColor3 = Color3.fromRGB(160, 255, 190),
         BackgroundTransparency = 0.35,
         BorderSizePixel = 0,
+        ZIndex = 4,
     }, reticle)
     a.ZIndex = 4
 end
 
--- highlight
 local hl = mk("Highlight", {
     FillColor = Color3.fromRGB(120, 255, 160),
     FillTransparency = 0.72,
@@ -1676,19 +1712,16 @@ local hl = mk("Highlight", {
 pcall(function() hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop end)
 
 local marked = nil
-
 local function clearMark()
     marked = nil
     hl.Adornee = nil
 end
-
 local function mark(h)
     marked = h
     hl.Adornee = h
 end
 
 local picking = false
-
 local function setPick(on)
     picking = on
     pickBtn.Text = on and "CANCEL PICK" or "PICK ON SCREEN"
@@ -1707,9 +1740,6 @@ local function setPick(on)
     end
 end
 
---============================================================
--- rays
---============================================================
 local function inset()
     local v = Vector2.zero
     pcall(function()
@@ -1733,11 +1763,9 @@ end
 local function conePick(vx, vy, radius)
     local cam = workspace.CurrentCamera
     if not cam then return nil end
-
     local best, bd, i = nil, nil, 0
     local from = cam.CFrame.Position
     local look = cam.CFrame.LookVector
-
     for _, d in ipairs(workspace:GetDescendants()) do
         i = i + 1
         if i % 300 == 0 then task.wait() end
@@ -1760,9 +1788,6 @@ local function conePick(vx, vy, radius)
     return best
 end
 
---============================================================
--- targeting
---============================================================
 local scanList, scanIdx = {}, 0
 
 local function showTarget()
@@ -1791,10 +1816,7 @@ local function doCycle()
 end
 
 local function doNext()
-    if #scanList == 0 then
-        doCycle()
-        return
-    end
+    if #scanList == 0 then doCycle() return end
     local e = scanList[scanIdx]
     if e and not e.host.Parent then
         scanList = scanNearby(CFG.scanRange)
@@ -1826,7 +1848,6 @@ local function doCenter()
     if not cam then return end
     local vp = cam.ViewportSize
     local vx, vy = vp.X / 2, vp.Y / 2
-
     local host = itemFromHit(rayAt(vx, vy)) or conePick(vx, vy, CFG.coneAssist)
     if not host then
         fail("Nothing at the reticle.")
@@ -1849,12 +1870,11 @@ local function tapAt(x, y)
     local cam = workspace.CurrentCamera
     if not cam then return end
 
-    local forPanel = Vector2.new(x, y)
     for _, o in ipairs({ panel, reopen }) do
         if o.Visible then
             local ap, as = o.AbsolutePosition, o.AbsoluteSize
-            if forPanel.X >= ap.X and forPanel.X <= ap.X + as.X
-                and forPanel.Y >= ap.Y and forPanel.Y <= ap.Y + as.Y then
+            if x >= ap.X and x <= ap.X + as.X
+                and y >= ap.Y and y <= ap.Y + as.Y then
                 return
             end
         end
@@ -1950,7 +1970,9 @@ onPress(miniBtn, function()
     reopen.Visible = true
 end)
 
-onPress(closeBtn, function() if getgenv().LT2Haul then getgenv().LT2Haul.destroy() end end)
+onPress(closeBtn, function()
+    if getgenv().LT2Haul then getgenv().LT2Haul.destroy() end
+end)
 
 amountBox.FocusLost:Connect(function()
     amountBox.Text = tostring(math.clamp(tonumber(amountBox.Text) or 1, 1, 50))
@@ -1958,7 +1980,6 @@ end)
 
 search:GetPropertyChangedSignal("Text"):Connect(refreshList)
 
--- drag panel
 local dragging, dragFrom, dragPos
 header.InputBegan:Connect(function(i)
     local t = i.UserInputType
@@ -1979,7 +2000,6 @@ UIS.InputChanged:Connect(function(i)
         dragPos.Y.Scale, dragPos.Y.Offset + d.Y)
 end)
 
--- world taps
 pcall(function()
     UIS.TouchTapInWorld:Connect(function(pos, byUi)
         if picking and not byUi then tapAt(pos.X, pos.Y) end
@@ -1997,7 +2017,6 @@ UIS.InputBegan:Connect(function(i)
     end
 end)
 
--- keys
 UIS.InputBegan:Connect(function(i)
     if i.UserInputType ~= Enum.UserInputType.Keyboard then return end
     if UIS:GetFocusedTextBox() then return end
@@ -2022,7 +2041,6 @@ UIS.InputBegan:Connect(function(i)
     end
 end)
 
--- loops
 rebuildIndex()
 refreshList()
 
@@ -2031,12 +2049,10 @@ task.spawn(function()
     while gui.Parent do
         local m = money()
         moneyLbl.Text = "$" .. m
-        if not picking then
-            selLbl.Text = "Selected: " .. (State.item or "none")
-        end
-        diag.Text = ("meth=%s tch=%s mse=%s")
-            :format(tostring(State.method), tostring(UIS.TouchEnabled),
-                tostring(UIS.MouseEnabled))
+        if not picking then selLbl.Text = "Selected: " .. (State.item or "none") end
+        diag.Text = ("meth=%s grabBtn=%s tch=%s")
+            :format(tostring(State.method), tostring(grabButton() ~= nil),
+                tostring(UIS.TouchEnabled))
         if m ~= lastMoney then
             lastMoney = m
             refreshList()
