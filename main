@@ -1,2080 +1,568 @@
---[[============================================================
-  LT2 · BUY & HAUL  v9.0
-  ------------------------------------------------------------
-  Grab uses the game's real flow:
-      1. camera looks at the item
-      2. tap the item to select it
-      3. tap the Grab button in ItemDraggingGUI
-      4. cursor is held on the destination, so the game's own
-         dragger carries it and our pose writes just reinforce
-  Falls back to pickup verbs, then drag shapes, then ownership +
-  frame write if the GUI never appears.
+--[[
+  LT2 · AUTO BUY & HAUL  ·  v9.2
+  Teleport in range -> tap item (mouse, then touch) -> resolve the Grab button by
+  name match, then by newly-appeared button diff, then by bottom-right sweep ->
+  press progressively until the drag state flips -> claim ownership -> drag -> drop -> sell.
+]]
 
-  TARGETING  CYCLE / NEXT / TAKE walk a distance list.
-             CENTER grabs under the reticle. NEAREST grabs
-             the closest. PICK ON SCREEN uses world taps.
-  DESTINATION  your plot, else in front of you.
-  KEYS  C cycle · N next · V take · B centre · G nearest
-        T probe · P pick · X stop/minimise · - minimise
-============================================================]]
-
-local VERSION = "v9.0"
-
-if getgenv and getgenv().LT2Haul then
-    pcall(function() getgenv().LT2Haul.destroy() end)
-end
-print("[LT2Haul] booting " .. VERSION)
+if getgenv().LT2_AB then pcall(getgenv().LT2_AB.stop) end
+local VERSION = "9.2"
 
 local Players = game:GetService("Players")
-local RS      = game:GetService("ReplicatedStorage")
-local RunSvc  = game:GetService("RunService")
-local UIS     = game:GetService("UserInputService")
-local GuiSvc  = game:GetService("GuiService")
-local VIM     = game:GetService("VirtualInputManager")
-local player  = Players.LocalPlayer
+local RS = game:GetService("RunService")
+local VIM = game:GetService("VirtualInputManager")
+local WS = game:GetService("Workspace")
+local LP = Players.LocalPlayer
+local PG = LP:WaitForChild("PlayerGui")
+local HUI = (typeof(gethui) == "function" and gethui()) or PG
 
-local CFG = {
-    scanRange   = 70,
-    scanCap     = 40,
-    coneAssist  = 110,
-    hopDistance = 110,
-    holdFrames  = 4,
-    holdStep    = 0.07,
-    arrive      = 10,
-    standGap    = 4.5,
-}
+local REMOTE_DRAG, REMOTE_OWNERSHIP, REMOTE_INTERACT, REMOTE_CHAT
+local running, stopFlag = false, false
+local selected, collapsed = {}, false
 
-local VERBS = { "Grab", "Pick up", "Pickup", "Carry", "Take", "Hold" }
+-- ── remote resolution ─────────────────────────────────────────
+task.spawn(function()
+  for _, d in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+    local n = d.Name
+    if n == "ClientIsDragging" and not REMOTE_DRAG then REMOTE_DRAG = d end
+    if n == "ClientRequestOwnership" and not REMOTE_OWNERSHIP then REMOTE_OWNERSHIP = d end
+    if n == "ClientInteracted" and not REMOTE_INTERACT then REMOTE_INTERACT = d end
+    if n == "PlayerChatted" and not REMOTE_CHAT then REMOTE_CHAT = d end
+  end
+end)
 
-local SKIP = {
-    baseplate = true, terrain = true, counter = true,
-    floor = true, ground = true, wall = true,
-    sign = true, light = true, ceiling = true,
-}
+-- ── panel ─────────────────────────────────────────────────────
+local panel = Instance.new("Frame")
+panel.Name = "LT2_AB_PANEL"
+panel.Size = UDim2.fromOffset(250, 330)
+panel.Position = UDim2.fromOffset(14, 60)
+panel.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+panel.BorderSizePixel = 0
+panel.Active = true
+panel.Draggable = true
+panel.Parent = HUI
+Instance.new("UICorner", panel).CornerRadius = UDim.new(0, 8)
+Instance.new("UIStroke", panel).Color = Color3.fromRGB(70, 70, 80)
 
-local CONTAINERS = {
-    "Properties", "PlayerModels", "LogModels", "ShopItems", "Stores",
-}
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -34, 0, 30)
+title.BackgroundTransparency = 1
+title.Font = Enum.Font.GothamBold
+title.TextSize = 13
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Position = UDim2.fromOffset(8, 0)
+title.TextColor3 = Color3.fromRGB(235, 235, 245)
+title.Text = "LT2 · AUTO BUY & HAUL  v" .. VERSION
+title.Parent = panel
 
-local NAME_KEYS = {
-    "BoxItemName", "ItemName", "PurchasedBoxItemName", "DisplayName", "Item",
-}
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(24, 20)
+minBtn.Position = UDim2.new(1, -30, 0, 5)
+minBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+minBtn.BorderSizePixel = 0
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 12
+minBtn.TextColor3 = Color3.fromRGB(230, 230, 240)
+minBtn.Text = "–"
+minBtn.Parent = panel
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 4)
 
-local State = {
-    item = nil, unbox = true, affordable = true, loopBuy = false,
-    autoHaul = false, running = false, slot = 0, method = nil,
-    sig = 1, verb = nil,
-}
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -16, 0, 16)
+status.Position = UDim2.fromOffset(8, 32)
+status.BackgroundTransparency = 1
+status.Font = Enum.Font.Code
+status.TextSize = 11
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextColor3 = Color3.fromRGB(120, 220, 140)
+status.Text = "boot…"
+status.Parent = panel
 
-local queue, busy = {}, false
+local diagLbl = Instance.new("TextLabel")
+diagLbl.Size = UDim2.new(1, -16, 0, 14)
+diagLbl.Position = UDim2.fromOffset(8, 48)
+diagLbl.BackgroundTransparency = 1
+diagLbl.Font = Enum.Font.Code
+diagLbl.TextSize = 10
+diagLbl.TextXAlignment = Enum.TextXAlignment.Left
+diagLbl.TextColor3 = Color3.fromRGB(150, 150, 165)
+diagLbl.Text = "diag: –"
+diagLbl.Parent = panel
 
-local function firstChild(parent, names)
-    if not parent then return nil end
-    for _, n in ipairs(names) do
-        local c = parent:FindFirstChild(n)
-        if c then return c end
-    end
-    return nil
+local list = Instance.new("ScrollingFrame")
+list.Size = UDim2.new(1, -16, 0, 150)
+list.Position = UDim2.fromOffset(8, 66)
+list.BackgroundColor3 = Color3.fromRGB(28, 28, 33)
+list.BorderSizePixel = 0
+list.ScrollBarThickness = 4
+list.CanvasSize = UDim2.new()
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+list.Parent = panel
+Instance.new("UICorner", list).CornerRadius = UDim.new(0, 6)
+local lay = Instance.new("UIListLayout", list)
+lay.Padding = UDim.new(0, 3)
+lay.SortOrder = Enum.SortOrder.LayoutOrder
+
+local logBox = Instance.new("ScrollingFrame")
+logBox.Size = UDim2.new(1, -16, 0, 46)
+logBox.Position = UDim2.fromOffset(8, 224)
+logBox.BackgroundColor3 = Color3.fromRGB(15, 15, 18)
+logBox.BorderSizePixel = 0
+logBox.ScrollBarThickness = 3
+logBox.CanvasSize = UDim2.new()
+logBox.AutomaticCanvasSize = Enum.AutomaticSize.Y
+logBox.Parent = panel
+Instance.new("UICorner", logBox).CornerRadius = UDim.new(0, 6)
+Instance.new("UIListLayout", logBox).Padding = UDim.new(0, 1)
+
+local function log(msg)
+  local l = Instance.new("TextLabel")
+  l.Size = UDim2.new(1, -6, 0, 12)
+  l.BackgroundTransparency = 1
+  l.Font = Enum.Font.Code
+  l.TextSize = 9
+  l.TextXAlignment = Enum.TextXAlignment.Left
+  l.TextColor3 = Color3.fromRGB(170, 175, 190)
+  l.Text = tostring(msg)
+  l.Parent = logBox
+  task.defer(function() logBox.CanvasPosition = Vector2.new(0, 1e6) end)
 end
 
-local Interaction = RS:FindFirstChild("Interaction")
-if not Interaction then
-    for _ = 1, 20 do
-        Interaction = RS:FindFirstChild("Interaction")
-        if Interaction then break end
-        task.wait(0.1)
-    end
+local function mkBtn(text, w, x, y, cb)
+  local b = Instance.new("TextButton")
+  b.Size = UDim2.fromOffset(w, 22)
+  b.Position = UDim2.fromOffset(x, y)
+  b.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+  b.BorderSizePixel = 0
+  b.Font = Enum.Font.GothamMedium
+  b.TextSize = 11
+  b.TextColor3 = Color3.fromRGB(230, 230, 240)
+  b.Text = text
+  b.Parent = panel
+  Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+  b.MouseButton1Click:Connect(cb)
+  return b
 end
 
-local Drag      = firstChild(Interaction, { "ClientIsDragging", "ClientDrag" })
-local Ownership = firstChild(Interaction, { "ClientRequestOwnership", "ClientRequestOwner", "RequestOwnership" })
-local Interact  = firstChild(Interaction, { "ClientInteracted", "ClientInteract" })
-
-local PlayerChatted = firstChild(RS:FindFirstChild("NPCDialog"), { "PlayerChatted" })
-local ItemInfo      = firstChild(RS, { "ClientItemInfo", "ItemInfo" })
-
-local Stores       = workspace:FindFirstChild("Stores")
-local ShopItems    = Stores and Stores:FindFirstChild("ShopItems")
-local PlayerModels = workspace:FindFirstChild("PlayerModels")
-local LogModels    = workspace:FindFirstChild("LogModels")
-
-local RAY_EXCLUDE = Enum.RaycastFilterType.Exclude
-    or Enum.RaycastFilterType.Blacklist
-
-local status
-local function say(t)
-    if status then
-        status.TextColor3 = Color3.fromRGB(150, 200, 255)
-        status.Text = t
+mkBtn("ALL", 46, 8, 276, function()
+  for _, row in ipairs(list:GetChildren()) do
+    if row:IsA("TextButton") then
+      selected[row.Name] = true
+      row.BackgroundColor3 = Color3.fromRGB(45, 90, 55)
     end
-end
+  end
+end)
 
-local function fail(t)
-    if status then
-        status.TextColor3 = Color3.fromRGB(255, 150, 150)
-        status.Text = t
+mkBtn("NONE", 54, 60, 276, function()
+  for _, row in ipairs(list:GetChildren()) do
+    if row:IsA("TextButton") then
+      selected[row.Name] = nil
+      row.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
     end
-    warn("[LT2Haul] " .. t)
-end
+  end
+end)
 
-local partCache = setmetatable({}, { __mode = "k" })
-local nameCache = setmetatable({}, { __mode = "k" })
-
-local function partOf(o)
-    if not o then return nil end
-    if o:IsA("BasePart") then return o end
-    if not o:IsA("Model") then return nil end
-    local hit = partCache[o]
-    if hit ~= nil then return hit or nil end
-    local found = o.PrimaryPart
-        or o:FindFirstChild("WoodSection")
-        or o:FindFirstChildWhichIsA("BasePart", true)
-    partCache[o] = found or false
-    return found
-end
-
-local function partsOf(host)
-    local out = {}
-    if not host then return out end
-    if host:IsA("BasePart") then
-        out[1] = host
-        return out
-    end
-    for _, d in ipairs(host:GetDescendants()) do
-        if d:IsA("BasePart") then out[#out + 1] = d end
-    end
-    return out
-end
-
-local function resolve(host)
-    local n = 0
-    while host and n < 5 do
-        if host:IsA("Model") or host:IsA("BasePart") then return host end
-        host = host.Parent
-        n = n + 1
-    end
-    return nil
-end
-
-local function pose(host, cf)
-    if not cf then return end
-    if host:IsA("Model") then
-        pcall(function() host:PivotTo(cf) end)
-    else
-        pcall(function() host.CFrame = cf end)
-    end
-end
-
-local function readName(v)
-    local val = v.Value
-    if typeof(val) == "string" then
-        return val ~= "" and val or nil
-    end
-    if typeof(val) == "Instance" then
-        local inner = val:FindFirstChild("ItemName")
-        if inner and typeof(inner.Value) == "string" and inner.Value ~= "" then
-            return inner.Value
+mkBtn("DUMP", 54, 120, 276, function()
+  log("── GUI DUMP ──")
+  for _, r in ipairs({ PG, HUI }) do
+    for _, d in ipairs(r:GetDescendants()) do
+      if d:IsA("GuiObject") and not d:FindFirstAncestor("LT2_AB_PANEL") then
+        local t = (d:IsA("TextButton") or d:IsA("TextLabel")) and (d.Text or "") or ""
+        local key = (d.Name .. " " .. t):lower()
+        if key:find("grab") or key:find("drag") or key:find("pick") then
+          log(d:GetFullName() .. " vis=" .. tostring(d.Visible) .. " sz=" .. tostring(d.AbsoluteSize))
         end
-        return val.Name
+      end
     end
-    return nil
-end
+  end
+  log("── END ──")
+end)
 
-local function nameOf(o)
-    local hit = nameCache[o]
-    if hit ~= nil then return hit or nil end
-    local out
-    for _, k in ipairs(NAME_KEYS) do
-        local v = o:FindFirstChild(k)
-        if v then
-            out = readName(v)
-            if out then break end
-        end
-        local a = o:GetAttribute(k)
-        if type(a) == "string" and a ~= "" then
-            out = a
-            break
-        elseif typeof(a) == "Instance" then
-            local inner = a:FindFirstChild("ItemName")
-            if inner and typeof(inner.Value) == "string" and inner.Value ~= "" then
-                out = inner.Value
-                break
-            end
-        end
+local startBtn = mkBtn("START", 84, 8, 302, function() end)
+mkBtn("STOP", 84, 98, 302, function()
+  stopFlag = true
+  status.Text = "stopping…"
+end)
+
+minBtn.MouseButton1Click:Connect(function()
+  collapsed = not collapsed
+  panel.Size = collapsed and UDim2.fromOffset(250, 32) or UDim2.fromOffset(250, 330)
+  for _, c in ipairs(panel:GetChildren()) do
+    if c ~= title and c ~= minBtn and c ~= panel:FindFirstChildOfClass("UICorner") and c ~= panel:FindFirstChildOfClass("UIStroke") then
+      c.Visible = not collapsed
     end
-    nameCache[o] = out or false
-    return out
+  end
+  minBtn.Text = collapsed and "+" or "–"
+end)
+
+-- ── helpers ───────────────────────────────────────────────────
+local function getCam() return WS.CurrentCamera end
+local function root()
+  local c = LP.Character
+  return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function posOf(o)
+  if not o or not o.Parent then return nil end
+  if o:IsA("Model") then return o:GetPivot().Position end
+  if o:IsA("BasePart") then return o.Position end
+  return nil
+end
+local function moveTo(o, cf)
+  pcall(function()
+    if o:IsA("Model") then o:PivotTo(cf) elseif o:IsA("BasePart") then o.CFrame = cf end
+  end)
+end
+local function lastInteraction()
+  local v = LP:FindFirstChild("LastInteraction", true)
+  return v and v:IsA("ValueBase") and tostring(v.Value) or nil
+end
+local function isVisible(d)
+  local n = d
+  while n do
+    if n:IsA("GuiObject") and not n.Visible then return false end
+    if n:IsA("ScreenGui") and not n.Enabled then return false end
+    if n == PG or n == HUI then break end
+    n = n.Parent
+  end
+  return true
+end
+local function isOurs(d) return d:FindFirstAncestor("LT2_AB_PANEL") ~= nil end
+
+local function buttonSet()
+  local set = {}
+  for _, r in ipairs({ PG, HUI }) do
+    for _, d in ipairs(r:GetDescendants()) do
+      if d:IsA("GuiButton") and d.Visible and not isOurs(d) and isVisible(d) then set[d] = true end
+    end
+  end
+  return set
 end
 
-local function rootOf()
-    local c = player.Character
-    return c and c:FindFirstChild("HumanoidRootPart") or nil
+local function namedGrabButtons()
+  local out = {}
+  for _, r in ipairs({ PG, HUI }) do
+    for _, d in ipairs(r:GetDescendants()) do
+      if d:IsA("GuiButton") and d.Visible and not isOurs(d) and isVisible(d) then
+        local t = (d:IsA("TextButton") and (d.Text or "")) or ""
+        local key = (d.Name .. " " .. t):lower()
+        if key:find("grab") or key:find("drag") or key:find("pickup") or key:find("pick up") then
+          local sz = d.AbsoluteSize
+          if sz.X > 4 and sz.Y > 4 then table.insert(out, d) end
+        end
+      end
+    end
+  end
+  return out
 end
 
-local function tp(cf)
-    local c = player.Character
-    if not c or not c.PrimaryPart then return end
-    pcall(function() c:PivotTo(cf) end)
+local function bottomRightButtons()
+  local cam = getCam()
+  local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+  local out = {}
+  for _, r in ipairs({ PG, HUI }) do
+    for _, d in ipairs(r:GetDescendants()) do
+      if d:IsA("GuiButton") and d.Visible and not isOurs(d) and isVisible(d) then
+        local c = d.AbsolutePosition + d.AbsoluteSize / 2
+        if c.X > vp.X * 0.5 and c.Y > vp.Y * 0.5 and d.AbsoluteSize.Magnitude > 6 then
+          table.insert(out, d)
+        end
+      end
+    end
+  end
+  return out
 end
 
-local function money()
-    local ls = player:FindFirstChild("leaderstats")
-    local m = ls and ls:FindFirstChild("Money")
-    return (m and m.Value) or 0
+local function candidates(before)
+  local out, seen = {}, {}
+  local function push(t)
+    for _, b in ipairs(t) do
+      if not seen[b] then
+        seen[b] = true
+        table.insert(out, b)
+      end
+    end
+  end
+  push(namedGrabButtons())
+  local fresh = {}
+  for b in pairs(buttonSet()) do
+    if not before[b] then table.insert(fresh, b) end
+  end
+  push(fresh)
+  push(bottomRightButtons())
+  return out
 end
 
---============================================================
--- raw input
---============================================================
-local function vimMove(vp)
-    if not vp then return end
-    pcall(function() VIM:SendMousePosition(vp.X, vp.Y) end)
-    pcall(function() VIM:SendMouseMoveEvent(vp.X, vp.Y, game) end)
+local function tapXY(x, y)
+  pcall(function() VIM:SendMouseMoveEvent(x, y, 0, game) end)
+  pcall(function() VIM:SendMouseButtonEvent(x, y, 0, true, game, 0) end)
+  task.wait(0.06)
+  pcall(function() VIM:SendMouseButtonEvent(x, y, 0, false, game, 0) end)
 end
 
-local function vimClick(vp)
-    if not vp then return false end
-    vimMove(vp)
-    task.wait(0.03)
-    pcall(function() VIM:SendMouseButtonEvent(vp.X, vp.Y, 0, true, game, 1) end)
+local function touchXY(x, y)
+  pcall(function()
+    VIM:SendTouchEvent(Enum.UserInputState.Begin, x, y, Vector2.new(x, y), nil, true, game)
     task.wait(0.05)
-    pcall(function() VIM:SendMouseButtonEvent(vp.X, vp.Y, 0, false, game, 1) end)
-    return true
+    VIM:SendTouchEvent(Enum.UserInputState.End, x, y, Vector2.new(x, y), nil, true, game)
+  end)
 end
 
-local function screenOf(worldPos)
-    local cam = workspace.CurrentCamera
-    if not cam or not worldPos then return nil end
-    local vp, on = cam:WorldToViewportPoint(worldPos)
-    if not on then return nil end
-    return vp
+local function pressButton(b)
+  local q = b.AbsolutePosition + b.AbsoluteSize / 2
+  tapXY(q.X, q.Y)
 end
 
---============================================================
--- the game's own grab button
---============================================================
-local function grabButton()
-    local pg = player:FindFirstChild("PlayerGui")
-    if not pg then return nil end
+local function standNear(p)
+  local r = root()
+  if not r then return end
+  local d = r.Position - p
+  d = Vector3.new(d.X, 0, d.Z)
+  if d.Magnitude < 0.5 then d = Vector3.new(1, 0, 0) end
+  r.CFrame = CFrame.lookAt(p + d.Unit * 4 + Vector3.new(0, 3, 0), p)
+end
 
-    local gui = pg:FindFirstChild("ItemDraggingGUI")
-    if gui then
-        local canDrag = gui:FindFirstChild("CanDrag", true)
-        if canDrag then
-            local b = canDrag:FindFirstChild("PlatformButton", true)
-            if b and b:IsA("GuiButton") and b.Visible then return b end
-            if canDrag:IsA("GuiButton") and canDrag.Visible then return canDrag end
-        end
+local function aimAt(p)
+  local c, r = getCam(), root()
+  if not c or not r then return end
+  local b = r.Position - p
+  b = Vector3.new(b.X, 0, b.Z)
+  if b.Magnitude < 0.5 then b = Vector3.new(0, 0, 1) end
+  c.CFrame = CFrame.lookAt(r.Position + Vector3.new(0, 5, 0) + b.Unit * 8, p)
+end
+
+local function dragActive(item, baseline)
+  if not item or not item.Parent then return false end
+  local li = lastInteraction()
+  if li and baseline and li ~= baseline then return true end
+  if item.Parent == getCam() then return true end
+  if REMOTE_DRAG and REMOTE_DRAG:IsA("RemoteFunction") then
+    local ok, res = pcall(function() return REMOTE_DRAG:InvokeServer() end)
+    if ok and res == true then return true end
+  end
+  return false
+end
+
+local function claim(item)
+  if REMOTE_OWNERSHIP then
+    pcall(function()
+      if REMOTE_OWNERSHIP:IsA("RemoteFunction") then REMOTE_OWNERSHIP:InvokeServer(item)
+      else REMOTE_OWNERSHIP:FireServer(item) end
+    end)
+  end
+  pcall(function()
+    local part = item:IsA("BasePart") and item or item:FindFirstChildWhichIsA("BasePart")
+    if part then part:SetNetworkOwner(LP) end
+  end)
+end
+
+local function remoteGrab(item, baseline)
+  if not REMOTE_DRAG then return false end
+  local ok = pcall(function()
+    if REMOTE_DRAG:IsA("RemoteFunction") then REMOTE_DRAG:InvokeServer(item)
+    else REMOTE_DRAG:FireServer(item) end
+  end)
+  if not ok then return false end
+  for _ = 1, 20 do
+    task.wait(0.1)
+    if dragActive(item, baseline) then return true end
+  end
+  return false
+end
+
+-- ── grab ──────────────────────────────────────────────────────
+local function grabItem(item)
+  local p = posOf(item)
+  if not p then return false end
+
+  standNear(p)
+  task.wait(0.35)
+  p = posOf(item) or p
+  aimAt(p)
+  task.wait(0.2)
+
+  local before = buttonSet()
+  local cam = getCam()
+  local sp, onScreen = cam:WorldToViewportPoint(p)
+
+  if onScreen then tapXY(sp.X, sp.Y) end
+  if fireclickdetector then pcall(fireclickdetector, item) end
+  task.wait(0.4)
+
+  if #namedGrabButtons() == 0 then
+    if onScreen then touchXY(sp.X, sp.Y) end
+    task.wait(0.4)
+  end
+
+  local baseline = lastInteraction()
+  local pressed = false
+
+  for _ = 1, 14 do
+    if stopFlag then return false end
+    local cands = candidates(before)
+    diagLbl.Text = string.format("diag: cand=%d li=%s", #cands, tostring(baseline ~= nil))
+    for _, b in ipairs(cands) do
+      pressButton(b)
+      task.wait(0.18)
+      if dragActive(item, baseline) then pressed = true break end
+      pcall(function() b:Activate() end)
+      task.wait(0.18)
+      if dragActive(item, baseline) then pressed = true break end
+      pcall(function()
+        local q = b.AbsolutePosition + b.AbsoluteSize / 2
+        b.MouseButton1Down:Fire(q.X, q.Y)
+        b.MouseButton1Up:Fire(q.X, q.Y)
+        b.MouseButton1Click:Fire()
+      end)
+      task.wait(0.18)
+      if dragActive(item, baseline) then pressed = true break end
     end
-
-    for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("GuiButton") and d.Visible then
-            local t = d.Name:lower()
-            if t:find("grab", 1, true) or t:find("drag", 1, true) then
-                return d
-            end
-        end
-    end
-    return nil
-end
-
-local function clickGuiButton(b)
-    if not b then return false end
-    local ap, as = b.AbsolutePosition, b.AbsoluteSize
-    if as.X <= 0 or as.Y <= 0 then return false end
-    return vimClick(ap + as * 0.5)
-end
-
-local function selectItem(p)
-    local cam = workspace.CurrentCamera
-    if not cam or not p then return false end
-    pcall(function() cam.CFrame = CFrame.lookAt(cam.CFrame.Position, p.Position) end)
-    task.wait(0.05)
-    local vp = screenOf(p.Position)
-    if not vp then return false end
-    return vimClick(vp)
-end
-
-local function lastInteraction(host)
-    return host and host:FindFirstChild("LastInteraction", true) or nil
-end
-
-local function grabViaGui(host)
-    local p = partOf(host)
-    if not p then return false end
-
-    selectItem(p)
+    if pressed then break end
     task.wait(0.12)
+  end
 
-    local btn = grabButton()
-    if not btn then return false end
-
-    local last = lastInteraction(host)
-    local before = last and last.Value
-
-    clickGuiButton(btn)
-    task.wait(0.1)
-
-    if not last then
-        task.wait(0.2)
-        return true
-    end
-
-    local deadline = os.clock() + 1.2
-    while os.clock() < deadline do
-        if last.Value ~= before then return true end
-        task.wait(0.05)
-    end
-    return last.Value ~= before
-end
-
---============================================================
--- ownership fallbacks
---============================================================
-local function requestOwn(p)
-    if not p or not p.Parent then return end
-    if Ownership then pcall(function() Ownership:FireServer(p) end) end
-    pcall(function() p:SetNetworkOwner(player) end)
-end
-
-local function owns(p)
-    if not p then return false end
-    local ok, o = pcall(function() return p:GetNetworkOwner() end)
-    return ok and o == player
-end
-
-local function waitOwn(p, t)
-    if not p then return false end
-    local start = os.clock()
-    while os.clock() - start < (t or 1.5) do
-        if owns(p) and not p.Anchored then return true end
-        requestOwn(p)
-        task.wait(0.05)
-    end
-    return owns(p) and not p.Anchored
-end
-
-local function release(host)
-    if not host then return end
-    for _, p in ipairs(partsOf(host)) do
-        if Drag then pcall(function() Drag:FireServer(p, false) end) end
-        pcall(function() p:SetNetworkOwnershipAuto() end)
-    end
-end
-
---============================================================
--- detection
---============================================================
-local function inContainer(host)
-    local n = host
-    for _ = 1, 8 do
-        if not n or n == workspace then return false end
-        for _, c in ipairs(CONTAINERS) do
-            if n.Name == c then return true end
-        end
-        n = n.Parent
-    end
+  if not pressed then
+    log("gui grab failed on " .. item.Name .. " — remote")
+    pressed = remoteGrab(item, baseline)
+  end
+  if not pressed then
+    log("GRAB FAILED: " .. item.Name)
     return false
+  end
+
+  claim(item)
+  log("grabbed: " .. item.Name)
+  return true
 end
 
-local function looksLikeItem(host)
-    if not host or not host:IsA("Model") then return false end
-    if host:FindFirstChild("Owner") then return true end
-    for _, k in ipairs(NAME_KEYS) do
-        if host:FindFirstChild(k) then return true end
-        if host:GetAttribute(k) ~= nil then return true end
+local function release(item)
+  local cands = namedGrabButtons()
+  if cands[1] then pressButton(cands[1]) end
+  pcall(function()
+    if REMOTE_DRAG then
+      if REMOTE_DRAG:IsA("RemoteFunction") then REMOTE_DRAG:InvokeServer(nil)
+      else REMOTE_DRAG:FireServer(nil) end
     end
-    return inContainer(host) and partOf(host) ~= nil
+  end)
+  task.wait(0.25)
 end
 
-local function itemFrom(inst)
-    if not inst then return nil end
-    if player.Character and inst:IsDescendantOf(player.Character) then return nil end
-    local n = inst
-    for _ = 1, 8 do
-        if not n or n == workspace then break end
-        if looksLikeItem(n) then return n end
-        n = n.Parent
+local function plotOrigin()
+  for _, m in ipairs(WS:GetChildren()) do
+    if m:IsA("Model") and m.Name:find(LP.Name) and m.Name:lower():find("plot") then
+      local o = m:FindFirstChild("OriginSquare", true)
+      if o and o:IsA("BasePart") then return o.Position end
     end
-    if inst:IsA("BasePart")
-        and not SKIP[inst.Name:lower()]
-        and inst.Size.Magnitude < 60 then
-        return inst
+  end
+  local r = root()
+  return r and r.Position or Vector3.zero
+end
+
+local function counterPos()
+  for _, d in ipairs(WS:GetDescendants()) do
+    if d.Name == "Counter" and d:IsA("BasePart") then return d.Position end
+  end
+  return nil
+end
+
+local function haulItem(item)
+  if not grabItem(item) then return false end
+
+  local counter = counterPos()
+  if counter then
+    moveTo(item, CFrame.new(counter + Vector3.new(0, 4, 0)))
+    task.wait(0.35)
+    if REMOTE_CHAT then
+      pcall(function() REMOTE_CHAT:InvokeServer({ ID = item.Name }, "ConfirmPurchase") end)
     end
-    return nil
+    task.wait(0.5)
+  end
+
+  local origin = plotOrigin()
+  moveTo(item, CFrame.new(origin + Vector3.new(math.random(-12, 12), 4, math.random(-12, 12))))
+  task.wait(0.3)
+  release(item)
+  claim(item)
+  return true
 end
 
-local function itemFromHit(hit)
-    return hit and itemFrom(hit.Instance) or nil
-end
-
---============================================================
--- names
---============================================================
-local function norm(s)
-    return (tostring(s):lower():gsub("[%s_%-%./]", ""))
-end
-
-local function score(o, target)
-    local t = norm(target)
-    if t == "" then return 0 end
-    local n = nameOf(o)
-    if n then
-        local b = norm(n)
-        if b == t then return 4 end
-        if #b >= 4 and #t >= 4
-            and (b:find(t, 1, true) or t:find(b, 1, true)) then
-            return 3
-        end
+-- ── stock list ────────────────────────────────────────────────
+local function buildList()
+  for _, ch in ipairs(list:GetChildren()) do
+    if ch:IsA("TextButton") then ch:Destroy() end
+  end
+  local seen, names = {}, {}
+  for _, d in ipairs(WS:GetDescendants()) do
+    if d:IsA("BasePart") and d:FindFirstAncestor("ShopItems") then
+      local m = d:FindFirstAncestorWhichIsA("Model")
+      if m and m.Parent and m.Parent.Name == "ShopItems" and not seen[m.Name] then
+        seen[m.Name] = true
+        table.insert(names, m.Name)
+      end
     end
-    local m = norm(o.Name)
-    if m == t then return 2 end
-    if #m >= 4 and #t >= 4
-        and (m:find(t, 1, true) or t:find(m, 1, true)) then
-        return 1
-    end
-    return 0
-end
-
-local function priceOf(name)
-    if not ItemInfo then return nil end
-    local info = ItemInfo:FindFirstChild(name)
-    local p = info and info:FindFirstChild("Price")
-    return p and p.Value
-end
-
---============================================================
--- stock index
---============================================================
-local index = { exact = {}, list = {}, words = {} }
-local names = {}
-local indexAt, indexBuilds = 0, 0
-
-local function indexAdd(tok, host)
-    if type(tok) ~= "string" or tok == "" then return end
-    local n = norm(tok)
-    if #n < 3 or #n > 48 then return end
-    if not index.exact[n] then index.exact[n] = host end
-    if #index.list < 6000 then
-        index.list[#index.list + 1] = { tok = n, host = host }
-    end
-    for w in tok:lower():gmatch("[%a%d]+") do
-        if #w >= 4 then
-            local b = index.words[w]
-            if not b then
-                b = {}
-                index.words[w] = b
-            end
-            if #b < 8 then b[#b + 1] = host end
-        end
-    end
-end
-
-local function indexContainer(c)
-    if not c then return end
-    for _, o in ipairs(c:GetDescendants()) do
-        local host = resolve(o)
-        if host then
-            local n = nameOf(o)
-            if n then
-                indexAdd(n, host)
-                local k = norm(n)
-                if names[k] == nil then names[k] = n end
-            end
-            if o:IsA("Model") or o:IsA("BasePart") then
-                indexAdd(o.Name, host)
-            end
-        end
-    end
-end
-
-local function shopFolders()
-    local out = {}
-    for _, o in ipairs(workspace:GetChildren()) do
-        if o ~= Stores then
-            local n = o.Name:lower()
-            if n:find("shop", 1, true) or n:find("store", 1, true) then
-                out[#out + 1] = o
-            end
-        end
-    end
-    return out
-end
-
-local function rebuildIndex()
-    index = { exact = {}, list = {}, words = {} }
-    names = {}
-    indexContainer(ShopItems)
-    if Stores then
-        for _, s in ipairs(Stores:GetChildren()) do
-            if s ~= ShopItems then indexContainer(s) end
-        end
-    end
-    for _, f in ipairs(shopFolders()) do indexContainer(f) end
-    indexAt = os.clock()
-    indexBuilds = indexBuilds + 1
-end
-
-local function usable(h)
-    return h and h.Parent and (h:IsA("Model") or h:IsA("BasePart"))
-end
-
-local function lookup(name)
-    local t = norm(name)
-    if t == "" then return nil end
-    if usable(index.exact[t]) then return index.exact[t] end
-    if #t >= 4 then
-        for _, e in ipairs(index.list) do
-            if e.tok:find(t, 1, true) or t:find(e.tok, 1, true) then
-                if usable(e.host) then return e.host end
-            end
-        end
-    end
-    for w in name:lower():gmatch("[%a%d]+") do
-        if #w >= 4 then
-            local b = index.words[w]
-            if b then
-                for _, h in ipairs(b) do
-                    if usable(h) then return h end
-                end
-            end
-        end
-    end
-    return nil
-end
-
-local function findStoreItem(name)
-    local hit = lookup(name)
-    if hit then return hit end
-    local best, bestScore, seen = nil, 0, 0
-    for _, o in ipairs(workspace:GetDescendants()) do
-        seen = seen + 1
-        if seen % 500 == 0 then task.wait() end
-        local c = resolve(o)
-        if c and partOf(c) then
-            local s = score(o, name)
-            if s > bestScore then
-                best, bestScore = c, s
-                if s >= 4 then break end
-            end
-        end
-    end
-    return best
-end
-
-local function findLoose(name)
-    local best, bestScore = nil, 0
-    for _, c in ipairs({ PlayerModels, LogModels }) do
-        if c then
-            for _, o in ipairs(c:GetChildren()) do
-                local h = resolve(o)
-                if h and partOf(h) then
-                    local own = h:FindFirstChild("Owner")
-                    if own and (own.Value == nil or own.Value == player) then
-                        local s = score(h, name)
-                        if s > bestScore then
-                            best, bestScore = h, s
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return best
-end
-
---============================================================
--- scanning
---============================================================
-local function scanNearby(range)
-    local root = rootOf()
-    local out = {}
-    if not root then return out end
-    local seenHosts, i = {}, 0
-    for _, d in ipairs(workspace:GetDescendants()) do
-        i = i + 1
-        if i % 400 == 0 then task.wait() end
-        if d:IsA("BasePart") and not d:IsDescendantOf(player.Character) then
-            local skip = SKIP[d.Name:lower()] or d.Size.Magnitude > 60
-            if not skip then
-                local host = itemFrom(d)
-                if host and host.Parent and not seenHosts[host] then
-                    local p = partOf(host)
-                    if p then
-                        local dist = (p.Position - root.Position).Magnitude
-                        if dist <= range then
-                            seenHosts[host] = true
-                            out[#out + 1] = { host = host, dist = dist }
-                        end
-                    end
-                end
-            end
-        end
-    end
-    table.sort(out, function(a, b) return a.dist < b.dist end)
-    local trimmed = {}
-    for k = 1, math.min(#out, CFG.scanCap) do trimmed[k] = out[k] end
-    return trimmed
-end
-
-local function nearestItem(range)
-    local l = scanNearby(range)
-    if #l == 0 then return nil end
-    return l[1].host, l[1].dist
-end
-
---============================================================
--- destination
---============================================================
-local function findPlot()
-    for _, o in ipairs(workspace:GetDescendants()) do
-        if o:IsA("Model") then
-            local own = o:FindFirstChild("Owner")
-            if own and own.Value == player then
-                local origin = o:FindFirstChild("OriginSquare")
-                if origin and origin:IsA("BasePart") then return o end
-            end
-        end
-    end
-    return nil
-end
-
-local function dropPoint()
-    local plot = findPlot()
-    if plot then
-        local origin = plot.OriginSquare.CFrame
-        local n = State.slot
-        State.slot = n + 1
-        local x = ((n % 6) - 3) * 7
-        local z = ((math.floor(n / 6) % 6) - 3) * 7
-        return CFrame.new(origin.Position + Vector3.new(x, 7, z)), true
-    end
-    local root = rootOf()
-    if not root then return nil, false end
-    return root.CFrame * CFrame.new(0, 1, -9), false
-end
-
---============================================================
--- carry
---============================================================
-local function fireVerb(host, verb)
-    if not Interact or not host or not verb then return end
-    pcall(function()
-        if Interact.FireServer then
-            Interact:FireServer(host, verb)
-        else
-            Interact:Fire(host, verb)
-        end
+  end
+  table.sort(names)
+  for i, n in ipairs(names) do
+    local row = Instance.new("TextButton")
+    row.Name = n
+    row.Size = UDim2.new(1, -6, 0, 20)
+    row.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+    row.BorderSizePixel = 0
+    row.Font = Enum.Font.Gotham
+    row.TextSize = 11
+    row.TextColor3 = Color3.fromRGB(225, 225, 235)
+    row.Text = n
+    row.LayoutOrder = i
+    row.Parent = list
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 4)
+    row.MouseButton1Click:Connect(function()
+      if selected[n] then
+        selected[n] = nil
+        row.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+      else
+        selected[n] = true
+        row.BackgroundColor3 = Color3.fromRGB(45, 90, 55)
+      end
     end)
+  end
+  log("stock: " .. #names .. " items")
 end
 
-local function dragOn(p)
-    if not p or not Drag then return end
-    local s = State.sig
-    pcall(function()
-        if s == 2 then
-            Drag:FireServer(true, p)
-        elseif s == 3 then
-            Drag:FireServer(p)
-        else
-            Drag:FireServer(p, true)
+local function findModel(name)
+  for _, d in ipairs(WS:GetDescendants()) do
+    if d:IsA("Model") and d.Name == name and d:FindFirstAncestor("ShopItems") then return d end
+  end
+end
+
+startBtn.MouseButton1Click:Connect(function()
+  if running then return end
+  running, stopFlag = true, false
+  status.Text = "running…"
+  task.spawn(function()
+    while not stopFlag do
+      local any = false
+      for name in pairs(selected) do
+        if stopFlag then break end
+        local item = findModel(name)
+        if item then
+          any = true
+          status.Text = "→ " .. name
+          haulItem(item)
+          task.wait(0.3)
         end
-    end)
-    if p.Anchored then pcall(function() p.Anchored = false end) end
-end
-
-local function beginCarry(p)
-    if not p then return end
-    local host = resolve(p)
-
-    if State.method == "gui" then
-        if grabViaGui(host) then return end
-    elseif State.method == "interact" then
-        fireVerb(p.Parent, State.verb)
-        task.wait(0.12)
-    elseif State.method == "brute" then
-        requestOwn(p)
-        task.wait(0.08)
-    else
-        dragOn(p)
+      end
+      if not any then
+        status.Text = "no stock — waiting"
+        task.wait(2)
+      end
+      task.wait(0.5)
     end
-end
-
-local function endCarry(p)
-    if not p then return end
-    if State.method == "interact" then
-        fireVerb(p.Parent, "Drop")
-        task.wait(0.05)
-    end
-    if Drag then pcall(function() Drag:FireServer(p, false) end) end
-end
-
---============================================================
--- method probe
---============================================================
-local function probeMethod(host)
-    local p = partOf(host)
-    if not p then return end
-
-    say("Testing carry methods...")
-    if not waitOwn(p, 2) then
-        State.method = "brute"
-        return
-    end
-
-    if grabViaGui(host) then
-        State.method = "gui"
-        say("GUI grab works.")
-        if Drag then pcall(function() Drag:FireServer(p, false) end) end
-        return
-    end
-
-    for s = 1, 3 do
-        if not p.Parent then break end
-        local before = p.Position
-        State.sig = s
-        dragOn(p)
-        task.wait(0.35)
-        local moved = (p.Position - before).Magnitude
-        if Drag then pcall(function() Drag:FireServer(p, false) end) end
-        if moved > 0.5 then
-            State.method = "drag"
-            say("Drag works (shape " .. s .. ").")
-            return
-        end
-    end
-
-    if Interact then
-        for _, v in ipairs(VERBS) do
-            if not p.Parent then break end
-            local before = p.Position
-            fireVerb(host, v)
-            task.wait(0.35)
-            if (p.Position - before).Magnitude > 0.5 then
-                State.method = "interact"
-                State.verb = v
-                say("Pickup works (\"" .. v .. "\").")
-                return
-            end
-        end
-    end
-
-    State.method = "brute"
-    say("No carry accepted — brute force only.")
-end
-
---============================================================
--- transport
---============================================================
-local function standBeside(p)
-    if not p then return end
-    local root = rootOf()
-    local dir = root and (root.Position - p.Position) or Vector3.new(0, 0, 1)
-    dir = Vector3.new(dir.X, 0, dir.Z)
-    if dir.Magnitude < 0.1 then dir = Vector3.new(0, 0, 1) end
-    local spot = p.Position + dir.Unit * CFG.standGap
-    tp(CFrame.lookAt(
-        Vector3.new(spot.X, p.Position.Y + 3, spot.Z),
-        Vector3.new(p.Position.X, p.Position.Y, p.Position.Z)
-    ))
-    task.wait(0.2)
-end
-
-local function writePose(host, cf, frames)
-    host = resolve(host)
-    if not host or not cf then return false end
-    local p = partOf(host)
-    if not p then return false end
-    if not waitOwn(p, 1.2) then return false end
-
-    local conn
-    conn = RunSvc.RenderStepped:Connect(function()
-        if not host.Parent or not p.Parent then
-            conn:Disconnect()
-            return
-        end
-        pose(host, cf)
-        p.CFrame = cf
-        vimMove(screenOf(cf.Position))
-    end)
-
-    task.wait((frames or CFG.holdFrames) * CFG.holdStep)
-    conn:Disconnect()
-
-    if not host.Parent then return false end
-    pose(host, cf)
-    p.CFrame = cf
-    vimMove(screenOf(cf.Position))
-    return true
-end
-
---============================================================
--- haul
---============================================================
-local function haul(host)
-    host = resolve(host)
-    if not host then return false end
-    local p = partOf(host)
-    if not p then return false end
-
-    if not State.method then probeMethod(host) end
-
-    local dest, onPlot = dropPoint()
-    if not dest then
-        fail("No character to drop from.")
-        return false
-    end
-
-    standBeside(p)
-    if not waitOwn(p, 2) then
-        fail("Ownership refused.")
-        return false
-    end
-
-    beginCarry(p)
-    task.wait(0.08)
-
-    local from = p.Position
-    local to = dest.Position
-    local rot = dest - dest.Position
-    local dist = (to - from).Magnitude
-    local steps = math.clamp(math.ceil(dist / CFG.hopDistance), 1, 10)
-
-    for i = 1, steps do
-        if not host.Parent or not p.Parent then break end
-        local mid = from:Lerp(to, i / steps)
-        tp(CFrame.new(mid + Vector3.new(0, 4, 0)))
-        task.wait(0.08)
-        waitOwn(p, 1)
-        writePose(host, CFrame.new(mid) * rot, 3)
-        task.wait(0.08)
-    end
-
-    if not host.Parent or not p.Parent then return false end
-
-    writePose(host, dest, CFG.holdFrames)
-    task.wait(0.1)
-
-    if (p.Position - to).Magnitude > CFG.arrive then
-        standBeside(p)
-        waitOwn(p, 1.5)
-        writePose(host, dest, 5)
-        task.wait(0.15)
-    end
-
-    local moved = (p.Position - from).Magnitude
-    local landed = (p.Position - to).Magnitude <= CFG.arrive
-
-    endCarry(p)
-    task.wait(0.05)
-    release(host)
-
-    if onPlot then
-        local plot = findPlot()
-        if plot then
-            tp(CFrame.new(plot.OriginSquare.Position + Vector3.new(0, 6, 0)))
-        end
-    end
-
-    if not landed then
-        fail(("Moved %.1f studs, not to target."):format(moved))
-        return false
-    end
-    return true
-end
-
-local function haulAndReport(host, label)
-    if not host or not host.Parent then
-        fail("Target vanished.")
-        return
-    end
-    if not rootOf() then
-        fail("No character.")
-        return
-    end
-    label = label or nameOf(host) or host.Name
-    say("Hauling " .. label .. "...")
-    enqueue(function()
-        if haul(host) then
-            say("Delivered " .. label .. ".")
-        else
-            fail("Couldn't move " .. label .. ".")
-        end
-    end)
-end
-
-function enqueue(fn)
-    queue[#queue + 1] = fn
-    if busy then return end
-    busy = true
-    task.spawn(function()
-        while #queue > 0 do
-            local f = table.remove(queue, 1)
-            local ok, err = pcall(f)
-            if not ok then warn("[LT2Haul] " .. tostring(err)) end
-        end
-        busy = false
-    end)
-end
-
-function itemOn(host, counter)
-    local p = partOf(host)
-    if not p then return false end
-    local flat = p.Position - counter.Position
-    flat = Vector3.new(flat.X, 0, flat.Z)
-    return flat.Magnitude < 10
-        and math.abs(p.Position.Y - counter.Position.Y) < 10
-end
-
---============================================================
--- shop
---============================================================
-local counters = {}
-
-local function refreshCounters()
-    local found = {}
-    if Stores then
-        for _, s in ipairs(Stores:GetChildren()) do
-            for _, d in ipairs(s:GetDescendants()) do
-                if d.Name == "Counter" and d:IsA("BasePart") then
-                    found[#found + 1] = d
-                end
-            end
-        end
-    end
-    if #found > 0 then counters = found end
-end
-
-local function nearestCounter(pos)
-    if #counters == 0 then refreshCounters() end
-    local best, bd
-    for _, c in ipairs(counters) do
-        local d = (c.Position - pos).Magnitude
-        if not bd or d < bd then best, bd = c, d end
-    end
-    return best
-end
-
-local function cashierAt(counter)
-    local parent = counter.Parent
-    if parent and parent:IsA("Model") and parent:FindFirstChild("Head") then
-        return parent
-    end
-    local best, bd
-    if Stores then
-        for _, s in ipairs(Stores:GetChildren()) do
-            for _, d in ipairs(s:GetDescendants()) do
-                if d:IsA("Model") and d:FindFirstChild("Head") and d.PrimaryPart then
-                    local dist = (d.PrimaryPart.Position - counter.Position).Magnitude
-                    if not bd or dist < bd then best, bd = d, dist end
-                end
-            end
-        end
-    end
-    return best
-end
-
-local function counterSpot(counter, cashier)
-    local npc = cashier and partOf(cashier)
-    local dir = npc
-        and (counter.Position - npc.Position)
-        or counter.CFrame.LookVector
-    dir = Vector3.new(dir.X, 0, dir.Z)
-    if dir.Magnitude < 0.05 then dir = Vector3.new(0, 0, 1) end
-    dir = dir.Unit
-    local half = math.abs(dir.X) * counter.Size.X * 0.5
-        + math.abs(dir.Z) * counter.Size.Z * 0.5
-    local spot = counter.Position + dir * (half + 0.55)
-
-    local params = RaycastParams.new()
-    params.FilterType = RAY_EXCLUDE
-    params.FilterDescendantsInstances = { player.Character }
-    local hit = workspace:Raycast(
-        spot + Vector3.new(0, 8, 0), Vector3.new(0, -26, 0), params)
-    local y = hit and (hit.Position.Y + 3) or spot.Y
-    local look = npc
-        and Vector3.new(npc.Position.X, y, npc.Position.Z)
-        or Vector3.new(counter.Position.X, y, counter.Position.Z)
-    return CFrame.lookAt(Vector3.new(spot.X, y, spot.Z), look)
-end
-
-local function standAtCounter(counter, cashier)
-    tp(counterSpot(counter, cashier))
-    task.wait(0.15)
-end
-
-local function payloadFor(cashier)
-    return {
-        Character = cashier,
-        Name = cashier.Name,
-        ID = cashier:FindFirstChild("ID"),
-        Dialog = cashier:FindFirstChild("Dialog"),
-    }
-end
-
-local function sellTo(cashier, counter)
-    if not PlayerChatted or not cashier then return nil end
-    local got
-    local conn
-    if PlayerModels then
-        conn = PlayerModels.ChildAdded:Connect(function(o)
-            task.spawn(function()
-                local h = resolve(o)
-                if not h then return end
-                local own = h:WaitForChild("Owner", 5)
-                local box = h:WaitForChild("PurchasedBoxItemName", 5)
-                if own and own.Value == player and box then got = h end
-            end)
-        end)
-    end
-
-    for attempt = 1, 4 do
-        if got then break end
-        say(("Confirming (%d/4)..."):format(attempt))
-        standAtCounter(counter, cashier)
-        task.wait(0.2)
-        local pl = payloadFor(cashier)
-        pcall(function() PlayerChatted:InvokeServer(pl, "ConfirmPurchase") end)
-        task.wait(0.45)
-        if got then break end
-        pcall(function() PlayerChatted:InvokeServer(pl, "yes") end)
-        task.wait(0.1)
-        pcall(function() PlayerChatted:InvokeServer(pl, "Yes") end)
-        task.wait(0.4)
-    end
-
-    if conn then conn:Disconnect() end
-    return got
-end
-
-local function buyOne(name)
-    if not rootOf() then
-        fail("No character.")
-        return false
-    end
-    local price = priceOf(name)
-    if price and money() < price then
-        fail(("Can't afford %s ($%d)."):format(name, price))
-        return false
-    end
-
-    say("Locating " .. name .. "...")
-    local item = findStoreItem(name)
-
-    if not item then
-        local loose = findLoose(name)
-        if loose then
-            haulAndReport(loose, name)
-            return true
-        end
-        say(name .. " out of stock — waiting...")
-        for _ = 1, 240 do
-            if not State.running then break end
-            task.wait(0.2)
-            item = findStoreItem(name)
-            if item then break end
-        end
-    end
-
-    if not item then
-        fail(name .. " never appeared.")
-        return false
-    end
-
-    local p = partOf(item)
-    if not p then
-        fail("Nothing to grab on " .. name .. ".")
-        return false
-    end
-
-    local counter = nearestCounter(p.Position)
-    if not counter then
-        fail("No counter found.")
-        return false
-    end
-    local cashier = cashierAt(counter)
-    if not cashier then
-        fail("No cashier.")
-        return false
-    end
-
-    if not State.method then probeMethod(item) end
-
-    say("Moving " .. name .. " to the counter...")
-    local top = counter.Position
-        + Vector3.new(0, counter.Size.Y * 0.5 + 0.8, 0)
-    local keep = p.CFrame - p.CFrame.Position
-
-    standBeside(p)
-    if not waitOwn(p, 2) then
-        fail("Ownership refused on " .. name .. ".")
-        return false
-    end
-    beginCarry(p)
-    task.wait(0.1)
-
-    writePose(item, CFrame.new(top) * keep, 6)
-    task.wait(0.2)
-    if not itemOn(item, counter) then
-        writePose(item, CFrame.new(top) * keep, 6)
-        task.wait(0.25)
-    end
-    standAtCounter(counter, cashier)
-
-    task.wait(0.3)
-    local bought = sellTo(cashier, counter)
-
-    if not bought then
-        say("Sale unconfirmed — taking it home anyway.")
-        if item.Parent then haul(item) end
-        return true
-    end
-
-    task.wait(0.2)
-    haulAndReport(bought, name)
-
-    if State.unbox then
-        for _ = 1, 4 do
-            if not bought.Parent then break end
-            fireVerb(bought, "Open box")
-            task.wait(0.25)
-        end
-    end
-    return true
-end
-
---============================================================
--- grabs
---============================================================
-local function grabSelected()
-    if not State.item then
-        fail("Select an item first.")
-        return
-    end
-    local o = findStoreItem(State.item) or findLoose(State.item)
-    if not o then
-        fail(State.item .. " isn't anywhere.")
-        return
-    end
-    haulAndReport(o, State.item)
-end
-
-local function grabLoose()
-    local root = rootOf()
-    local targets = {}
-    if LogModels then
-        for _, l in ipairs(LogModels:GetChildren()) do
-            if l.Name:sub(1, 6) == "Loose_" then
-                local p = partOf(l)
-                local own = l:FindFirstChild("Owner")
-                if p and own then
-                    local mine = own.Value == player
-                    local stray = own.Value == nil and root
-                        and (p.Position - root.Position).Magnitude < 150
-                    if mine or stray then targets[#targets + 1] = l end
-                end
-            end
-        end
-    end
-    if #targets == 0 then
-        fail("Nothing loose.")
-        return
-    end
-    say(("Hauling %d loose item(s)..."):format(#targets))
-    for _, m in ipairs(targets) do
-        enqueue(function() haul(m) end)
-    end
-end
-
-local function watch(c)
-    if not c then return end
-    c.ChildAdded:Connect(function(o)
-        task.spawn(function()
-            local h = resolve(o)
-            if not h then return end
-            local own = h:FindFirstChild("Owner") or h:WaitForChild("Owner", 6)
-            if own and own.Value == player and State.autoHaul then
-                task.wait(0.5)
-                if State.autoHaul then enqueue(function() haul(h) end) end
-            end
-        end)
-    end)
-end
-watch(PlayerModels)
-watch(LogModels)
-
---============================================================
--- GUI
---============================================================
-local gui = Instance.new("ScreenGui")
-gui.Name = "LT2Haul"
-gui.ResetOnSpawn = false
-gui.IgnoreGuiInset = true
-gui.DisplayOrder = 100
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-
-local okParent = false
-pcall(function()
-    local h = gethui and gethui()
-    if h then gui.Parent = h; okParent = true end
-end)
-if not okParent then
-    pcall(function()
-        gui.Parent = player:WaitForChild("PlayerGui", 10)
-        okParent = gui.Parent ~= nil
-    end)
-end
-if not okParent then pcall(function() gui.Parent = game:GetService("CoreGui") end) end
-
-local function mk(class, props, parent)
-    local o = Instance.new(class)
-    for k, v in pairs(props) do o[k] = v end
-    o.Parent = parent
-    return o
-end
-
-local function onPress(btn, fn)
-    local last = 0
-    local function go()
-        local now = os.clock()
-        if now - last < 0.18 then return end
-        last = now
-        local ok, err = pcall(fn)
-        if not ok then warn("[LT2Haul] press: " .. tostring(err)) end
-    end
-    pcall(function() btn.Activated:Connect(go) end)
-    pcall(function() btn.MouseButton1Click:Connect(go) end)
-end
-
-local reopen = mk("TextButton", {
-    Size = UDim2.fromOffset(150, 36),
-    Position = UDim2.fromOffset(10, 10),
-    BackgroundColor3 = Color3.fromRGB(24, 26, 29),
-    BorderSizePixel = 0,
-    Text = "LT2 " .. VERSION,
-    Font = Enum.Font.GothamBold,
-    TextSize = 12,
-    TextColor3 = Color3.fromRGB(190, 255, 200),
-    Visible = false,
-}, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 7) }, reopen)
-
-local panel = mk("Frame", {
-    Size = UDim2.fromOffset(320, 700),
-    AnchorPoint = Vector2.new(0, 0.5),
-    Position = UDim2.new(0, 8, 0.5, 0),
-    BackgroundColor3 = Color3.fromRGB(16, 17, 19),
-    BorderSizePixel = 0,
-    Active = true,
-}, gui)
-mk("UICorner", { CornerRadius = UDim.new(0, 8) }, panel)
-mk("UIStroke", { Color = Color3.fromRGB(52, 54, 58), Thickness = 1 }, panel)
-
-local scale = mk("UIScale", { Scale = 1 }, panel)
-local function fit()
-    local cam = workspace.CurrentCamera
-    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-    scale.Scale = math.clamp(math.min(vp.Y / 740, vp.X / 380), 0.42, 1.05)
-end
-fit()
-if workspace.CurrentCamera then
-    workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(fit)
-end
-
-local header = mk("Frame", {
-    Size = UDim2.new(1, 0, 0, 36),
-    BackgroundColor3 = Color3.fromRGB(24, 26, 29),
-    BorderSizePixel = 0,
-    Active = true,
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 8) }, header)
-
-mk("TextLabel", {
-    Size = UDim2.new(1, -142, 1, 0),
-    Position = UDim2.fromOffset(10, 0),
-    BackgroundTransparency = 1,
-    Text = "LT2 · BUY & HAUL " .. VERSION,
-    Font = Enum.Font.GothamBold,
-    TextSize = 12,
-    TextColor3 = Color3.fromRGB(235, 236, 238),
-    TextXAlignment = Enum.TextXAlignment.Left,
-    TextTruncate = Enum.TextTruncate.AtEnd,
-}, header)
-
-local moneyLbl = mk("TextLabel", {
-    Size = UDim2.fromOffset(54, 36),
-    Position = UDim2.new(1, -134, 0, 0),
-    BackgroundTransparency = 1,
-    Text = "$0",
-    Font = Enum.Font.GothamBold,
-    TextSize = 11,
-    TextColor3 = Color3.fromRGB(120, 220, 140),
-    TextXAlignment = Enum.TextXAlignment.Right,
-}, header)
-
-local miniBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(34, 30),
-    Position = UDim2.new(1, -78, 0, 3),
-    BackgroundColor3 = Color3.fromRGB(44, 46, 50),
-    BorderSizePixel = 0,
-    Text = "-",
-    Font = Enum.Font.GothamBold,
-    TextSize = 16,
-    TextColor3 = Color3.fromRGB(210, 212, 215),
-}, header)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, miniBtn)
-
-local closeBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(38, 30),
-    Position = UDim2.new(1, -40, 0, 3),
-    BackgroundColor3 = Color3.fromRGB(60, 30, 30),
-    BorderSizePixel = 0,
-    Text = "X",
-    Font = Enum.Font.GothamBold,
-    TextSize = 13,
-    TextColor3 = Color3.fromRGB(255, 200, 200),
-}, header)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, closeBtn)
-
-local search = mk("TextBox", {
-    Size = UDim2.new(1, -20, 0, 32),
-    Position = UDim2.fromOffset(10, 44),
-    BackgroundColor3 = Color3.fromRGB(26, 28, 31),
-    BorderSizePixel = 0,
-    PlaceholderText = "Search shelves...",
-    Font = Enum.Font.Gotham,
-    TextSize = 13,
-    TextColor3 = Color3.fromRGB(230, 230, 230),
-    ClearTextOnFocus = false,
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, search)
-
-local list = mk("ScrollingFrame", {
-    Size = UDim2.new(1, -20, 0, 210),
-    Position = UDim2.fromOffset(10, 82),
-    BackgroundColor3 = Color3.fromRGB(21, 22, 25),
-    BorderSizePixel = 0,
-    ScrollBarThickness = 8,
-    CanvasSize = UDim2.new(),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, list)
-
-local empty = mk("TextLabel", {
-    Size = UDim2.new(1, -16, 0, 60),
-    Position = UDim2.fromOffset(8, 8),
-    BackgroundTransparency = 1,
-    Text = "",
-    Font = Enum.Font.Gotham,
-    TextSize = 12,
-    TextColor3 = Color3.fromRGB(120, 122, 126),
-    TextWrapped = true,
-    Visible = false,
-}, list)
-
-local diag = mk("TextLabel", {
-    Size = UDim2.new(1, -20, 0, 14),
-    Position = UDim2.fromOffset(10, 296),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.Gotham,
-    TextSize = 9,
-    TextColor3 = Color3.fromRGB(110, 112, 116),
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, panel)
-
-local selLbl = mk("TextLabel", {
-    Size = UDim2.new(1, -20, 0, 18),
-    Position = UDim2.fromOffset(10, 312),
-    BackgroundTransparency = 1,
-    Text = "Selected: none",
-    Font = Enum.Font.GothamMedium,
-    TextSize = 11,
-    TextColor3 = Color3.fromRGB(180, 200, 255),
-    TextXAlignment = Enum.TextXAlignment.Left,
-    TextTruncate = Enum.TextTruncate.AtEnd,
-}, panel)
-
-local rows = {}
-local ROW_H = 34
-local refreshList
-
-local function row(name)
-    local b = mk("TextButton", {
-        Size = UDim2.new(1, -8, 0, ROW_H - 4),
-        BackgroundColor3 = Color3.fromRGB(30, 32, 35),
-        BorderSizePixel = 0,
-        Text = "  " .. name,
-        Font = Enum.Font.Gotham,
-        TextSize = 12,
-        TextColor3 = Color3.fromRGB(215, 216, 219),
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextTruncate = Enum.TextTruncate.AtEnd,
-        Visible = false,
-    }, list)
-    mk("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
-    onPress(b, function()
-        State.item = (State.item == name) and nil or name
-        refreshList()
-    end)
-    rows[name] = b
-end
-
-local lastSig
-
-refreshList = function()
-    if not gui.Parent then return end
-    if os.clock() - indexAt > 10 then rebuildIndex() end
-
-    local filter = search.Text:lower():gsub("^%s+", ""):gsub("%s+$", "")
-    local purse = money()
-
-    local entries, shelved = {}, 0
-    for _, d in pairs(names) do
-        shelved = shelved + 1
-        if filter == "" or d:lower():find(filter, 1, true) then
-            if lookup(d) then
-                local pr = priceOf(d)
-                entries[#entries + 1] = {
-                    name = d, price = pr, short = pr ~= nil and pr > purse,
-                }
-            end
-        end
-    end
-
-    table.sort(entries, function(a, b) return a.name < b.name end)
-
-    local keep = {}
-    for _, e in ipairs(entries) do
-        if not State.affordable or not e.short then keep[#keep + 1] = e end
-    end
-
-    local sig = table.concat({
-        #keep, purse, tostring(State.item), tostring(State.affordable),
-        indexBuilds, filter,
-    }, "|")
-    if sig == lastSig then return end
-    lastSig = sig
-
-    local shown = {}
-    for i, e in ipairs(keep) do
-        local b = rows[e.name] or row(e.name)
-        shown[e.name] = true
-        local label = "  " .. e.name
-        if e.price then
-            label = label .. ("  ·  $%d"):format(e.price)
-            if e.short then label = label .. ("  need $%d"):format(e.price - purse) end
-        end
-        b.Visible = true
-        b.Position = UDim2.fromOffset(4, (i - 1) * ROW_H + 4)
-        b.Text = label
-        b.BackgroundColor3 = (State.item == e.name)
-            and Color3.fromRGB(38, 66, 46) or Color3.fromRGB(30, 32, 35)
-        b.TextColor3 = e.short and Color3.fromRGB(205, 150, 150)
-            or (State.item == e.name) and Color3.fromRGB(210, 255, 218)
-            or Color3.fromRGB(215, 216, 219)
-    end
-
-    for n, b in pairs(rows) do
-        if not shown[n] then b.Visible = false end
-    end
-
-    list.CanvasSize = UDim2.fromOffset(0, #keep * ROW_H + 8)
-
-    if #keep == 0 then
-        empty.Visible = true
-        empty.Text = shelved == 0
-            and "Nothing on the shelves. Stand near a shop."
-            or (filter ~= "" and ("Nothing matching \"%s\"."):format(filter)
-                or "Nothing affordable.")
-    else
-        empty.Visible = false
-    end
-end
-
-local amountBox = mk("TextBox", {
-    Size = UDim2.fromOffset(46, 32),
-    Position = UDim2.fromOffset(10, 334),
-    BackgroundColor3 = Color3.fromRGB(26, 28, 31),
-    BorderSizePixel = 0,
-    Text = "1",
-    Font = Enum.Font.GothamBold,
-    TextSize = 13,
-    TextColor3 = Color3.fromRGB(235, 235, 235),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, amountBox)
-
-local function toggle(label, key, pos, def, w)
-    State[key] = def and true or false
-    local b = mk("TextButton", {
-        Size = UDim2.fromOffset(w or 100, 32),
-        Position = pos,
-        BorderSizePixel = 0,
-        Text = label,
-        Font = Enum.Font.GothamMedium,
-        TextSize = 11,
-    }, panel)
-    mk("UICorner", { CornerRadius = UDim.new(0, 6) }, b)
-    local function paint()
-        b.BackgroundColor3 = State[key]
-            and Color3.fromRGB(38, 92, 54) or Color3.fromRGB(32, 34, 37)
-        b.TextColor3 = State[key]
-            and Color3.fromRGB(190, 255, 200) or Color3.fromRGB(200, 201, 204)
-    end
-    paint()
-    onPress(b, function()
-        State[key] = not State[key]
-        paint()
-        if key == "affordable" then refreshList() end
-    end)
-end
-
-toggle("LOOP", "loopBuy", UDim2.fromOffset(62, 334), false, 100)
-toggle("UNBOX", "unbox", UDim2.fromOffset(168, 334), true, 122)
-
-local refreshBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(100, 32),
-    Position = UDim2.fromOffset(10, 370),
-    BackgroundColor3 = Color3.fromRGB(32, 34, 37),
-    BorderSizePixel = 0,
-    Text = "REFRESH",
-    Font = Enum.Font.GothamMedium,
-    TextSize = 11,
-    TextColor3 = Color3.fromRGB(200, 201, 204),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, refreshBtn)
-onPress(refreshBtn, function()
-    lastSig = nil
-    rebuildIndex()
-    refreshList()
+    running = false
+    status.Text = "stopped"
+  end)
 end)
 
-toggle("AFFORDABLE", "affordable", UDim2.fromOffset(168, 370), true, 122)
+buildList()
+status.Text = "ready"
+log("v" .. VERSION .. " · drag=" .. tostring(REMOTE_DRAG ~= nil) .. " own=" .. tostring(REMOTE_OWNERSHIP ~= nil))
 
-local buyBtn = mk("TextButton", {
-    Size = UDim2.new(1, -20, 0, 38),
-    Position = UDim2.fromOffset(10, 406),
-    BackgroundColor3 = Color3.fromRGB(45, 120, 66),
-    BorderSizePixel = 0,
-    Text = "BUY & HAUL",
-    Font = Enum.Font.GothamBold,
-    TextSize = 13,
-    TextColor3 = Color3.fromRGB(240, 255, 242),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 7) }, buyBtn)
-
-local fetchBtn = mk("TextButton", {
-    Size = UDim2.new(1, -20, 0, 32),
-    Position = UDim2.fromOffset(10, 448),
-    BackgroundColor3 = Color3.fromRGB(72, 58, 32),
-    BorderSizePixel = 0,
-    Text = "GRAB SELECTED (no pay)",
-    Font = Enum.Font.GothamBold,
-    TextSize = 11,
-    TextColor3 = Color3.fromRGB(255, 238, 205),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 7) }, fetchBtn)
-
-local looseBtn = mk("TextButton", {
-    Size = UDim2.new(1, -20, 0, 32),
-    Position = UDim2.fromOffset(10, 484),
-    BackgroundColor3 = Color3.fromRGB(36, 62, 96),
-    BorderSizePixel = 0,
-    Text = "GRAB ALL LOOSE",
-    Font = Enum.Font.GothamBold,
-    TextSize = 11,
-    TextColor3 = Color3.fromRGB(220, 235, 255),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 7) }, looseBtn)
-
-toggle("AUTO HAUL", "autoHaul", UDim2.fromOffset(10, 520), false, 94)
-
-local nearestBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(94, 32),
-    Position = UDim2.fromOffset(108, 520),
-    BackgroundColor3 = Color3.fromRGB(58, 42, 78),
-    BorderSizePixel = 0,
-    Text = "NEAREST",
-    Font = Enum.Font.GothamBold,
-    TextSize = 10,
-    TextColor3 = Color3.fromRGB(232, 214, 255),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, nearestBtn)
-
-local centerBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(94, 32),
-    Position = UDim2.fromOffset(206, 520),
-    BackgroundColor3 = Color3.fromRGB(30, 62, 62),
-    BorderSizePixel = 0,
-    Text = "CENTER",
-    Font = Enum.Font.GothamBold,
-    TextSize = 10,
-    TextColor3 = Color3.fromRGB(190, 245, 240),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, centerBtn)
-
-local cycleBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(94, 32),
-    Position = UDim2.fromOffset(10, 556),
-    BackgroundColor3 = Color3.fromRGB(46, 46, 88),
-    BorderSizePixel = 0,
-    Text = "CYCLE",
-    Font = Enum.Font.GothamBold,
-    TextSize = 10,
-    TextColor3 = Color3.fromRGB(214, 220, 255),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, cycleBtn)
-
-local nextBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(94, 32),
-    Position = UDim2.fromOffset(108, 556),
-    BackgroundColor3 = Color3.fromRGB(36, 38, 62),
-    BorderSizePixel = 0,
-    Text = "NEXT",
-    Font = Enum.Font.GothamBold,
-    TextSize = 10,
-    TextColor3 = Color3.fromRGB(200, 206, 240),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, nextBtn)
-
-local takeBtn = mk("TextButton", {
-    Size = UDim2.fromOffset(94, 32),
-    Position = UDim2.fromOffset(206, 556),
-    BackgroundColor3 = Color3.fromRGB(38, 92, 54),
-    BorderSizePixel = 0,
-    Text = "TAKE",
-    Font = Enum.Font.GothamBold,
-    TextSize = 10,
-    TextColor3 = Color3.fromRGB(210, 255, 220),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 6) }, takeBtn)
-
-local pickBtn = mk("TextButton", {
-    Size = UDim2.new(1, -20, 0, 32),
-    Position = UDim2.fromOffset(10, 592),
-    BackgroundColor3 = Color3.fromRGB(44, 44, 78),
-    BorderSizePixel = 0,
-    Text = "PICK ON SCREEN",
-    Font = Enum.Font.GothamBold,
-    TextSize = 11,
-    TextColor3 = Color3.fromRGB(215, 220, 255),
-}, panel)
-mk("UICorner", { CornerRadius = UDim.new(0, 7) }, pickBtn)
-
-mk("TextLabel", {
-    Size = UDim2.new(1, -20, 0, 14),
-    Position = UDim2.fromOffset(10, 628),
-    BackgroundTransparency = 1,
-    Text = "CYCLE → NEXT · TAKE · CENTER aims",
-    Font = Enum.Font.Gotham,
-    TextSize = 9,
-    TextColor3 = Color3.fromRGB(120, 124, 132),
-    TextXAlignment = Enum.TextXAlignment.Left,
-}, panel)
-
-status = mk("TextLabel", {
-    Size = UDim2.new(1, -20, 0, 18),
-    Position = UDim2.fromOffset(10, 644),
-    BackgroundTransparency = 1,
-    Text = "Idle · " .. VERSION,
-    Font = Enum.Font.Gotham,
-    TextSize = 10,
-    TextColor3 = Color3.fromRGB(150, 200, 255),
-    TextXAlignment = Enum.TextXAlignment.Left,
-    TextTruncate = Enum.TextTruncate.AtEnd,
-}, panel)
-
-local reticle = mk("Frame", {
-    Size = UDim2.fromOffset(26, 26),
-    AnchorPoint = Vector2.new(0.5, 0.5),
-    Position = UDim2.fromScale(0.5, 0.5),
-    BackgroundTransparency = 1,
-    Active = false,
-    ZIndex = 4,
-}, gui)
-for _, s in ipairs({ UDim2.fromOffset(2, 26), UDim2.fromOffset(26, 2) }) do
-    local a = mk("Frame", {
-        Size = s,
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.fromScale(0.5, 0.5),
-        BackgroundColor3 = Color3.fromRGB(160, 255, 190),
-        BackgroundTransparency = 0.35,
-        BorderSizePixel = 0,
-        ZIndex = 4,
-    }, reticle)
-    a.ZIndex = 4
-end
-
-local hl = mk("Highlight", {
-    FillColor = Color3.fromRGB(120, 255, 160),
-    FillTransparency = 0.72,
-    OutlineColor = Color3.fromRGB(120, 255, 160),
-    OutlineTransparency = 0.1,
-}, gui)
-pcall(function() hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop end)
-
-local marked = nil
-local function clearMark()
-    marked = nil
-    hl.Adornee = nil
-end
-local function mark(h)
-    marked = h
-    hl.Adornee = h
-end
-
-local picking = false
-local function setPick(on)
-    picking = on
-    pickBtn.Text = on and "CANCEL PICK" or "PICK ON SCREEN"
-    pickBtn.BackgroundColor3 = on
-        and Color3.fromRGB(120, 70, 30) or Color3.fromRGB(44, 44, 78)
-    if on then
-        panel.Visible = false
-        reopen.Visible = true
-        reopen.Text = "CANCEL PICK"
-        say("Tap an item.")
-    else
-        clearMark()
-        panel.Visible = true
-        reopen.Visible = false
-        reopen.Text = "LT2 " .. VERSION
-    end
-end
-
-local function inset()
-    local v = Vector2.zero
-    pcall(function()
-        local t = GuiSvc:GetGuiInset()
-        if typeof(t) == "Vector2" then v = t end
-    end)
-    return v
-end
-
-local function rayAt(vx, vy)
-    local cam = workspace.CurrentCamera
-    if not cam then return nil end
-    local r = cam:ViewportPointToRay(vx, vy)
-    local p = RaycastParams.new()
-    p.FilterType = RAY_EXCLUDE
-    p.FilterDescendantsInstances = player.Character
-        and { player.Character } or {}
-    return workspace:Raycast(r.Origin, r.Direction * 1500, p)
-end
-
-local function conePick(vx, vy, radius)
-    local cam = workspace.CurrentCamera
-    if not cam then return nil end
-    local best, bd, i = nil, nil, 0
-    local from = cam.CFrame.Position
-    local look = cam.CFrame.LookVector
-    for _, d in ipairs(workspace:GetDescendants()) do
-        i = i + 1
-        if i % 300 == 0 then task.wait() end
-        if d:IsA("BasePart") and not d:IsDescendantOf(player.Character) then
-            local host = itemFrom(d)
-            if host and host.Parent then
-                local off = d.Position - from
-                if off:Dot(look) > 0 and off.Magnitude < 220 then
-                    local sp, on = cam:WorldToViewportPoint(d.Position)
-                    if on and sp.Z > 0 then
-                        local px = math.sqrt((sp.X - vx) ^ 2 + (sp.Y - vy) ^ 2)
-                        if px <= radius and (not bd or px < bd) then
-                            best, bd = host, px
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return best
-end
-
-local scanList, scanIdx = {}, 0
-
-local function showTarget()
-    local e = scanList[scanIdx]
-    if not e or not e.host.Parent then
-        clearMark()
-        say("Target gone.")
-        return false
-    end
-    mark(e.host)
-    say(("Target %d/%d · %s · %.0f")
-        :format(scanIdx, #scanList, nameOf(e.host) or e.host.Name, e.dist))
-    return true
-end
-
-local function doCycle()
-    scanList = scanNearby(CFG.scanRange)
-    scanIdx = 0
-    if #scanList == 0 then
-        clearMark()
-        fail(("Nothing within %d studs."):format(CFG.scanRange))
-        return
-    end
-    scanIdx = 1
-    showTarget()
-end
-
-local function doNext()
-    if #scanList == 0 then doCycle() return end
-    local e = scanList[scanIdx]
-    if e and not e.host.Parent then
-        scanList = scanNearby(CFG.scanRange)
-        scanIdx = math.clamp(scanIdx, 1, math.max(#scanList, 1))
-    end
-    if #scanList == 0 then
-        clearMark()
-        fail("Nothing nearby.")
-        return
-    end
-    scanIdx = scanIdx % #scanList + 1
-    showTarget()
-end
-
-local function doTake()
-    local e = scanList[scanIdx]
-    if not e or not e.host.Parent then
-        fail("Nothing marked — press CYCLE.")
-        return
-    end
-    local host = e.host
-    clearMark()
-    scanList, scanIdx = {}, 0
-    haulAndReport(host)
-end
-
-local function doCenter()
-    local cam = workspace.CurrentCamera
-    if not cam then return end
-    local vp = cam.ViewportSize
-    local vx, vy = vp.X / 2, vp.Y / 2
-    local host = itemFromHit(rayAt(vx, vy)) or conePick(vx, vy, CFG.coneAssist)
-    if not host then
-        fail("Nothing at the reticle.")
-        return
-    end
-    haulAndReport(host)
-end
-
-local function doNearest()
-    local host = nearestItem(CFG.scanRange)
-    if not host then
-        fail(("Nothing within %d studs."):format(CFG.scanRange))
-        return
-    end
-    haulAndReport(host)
-end
-
-local function tapAt(x, y)
-    if not picking then return end
-    local cam = workspace.CurrentCamera
-    if not cam then return end
-
-    for _, o in ipairs({ panel, reopen }) do
-        if o.Visible then
-            local ap, as = o.AbsolutePosition, o.AbsoluteSize
-            if x >= ap.X and x <= ap.X + as.X
-                and y >= ap.Y and y <= ap.Y + as.Y then
-                return
-            end
-        end
-    end
-
-    local off = inset()
-    local vx = math.clamp(x - off.X, 0, math.max(cam.ViewportSize.X - 1, 0))
-    local vy = math.clamp(y - off.Y, 0, math.max(cam.ViewportSize.Y - 1, 0))
-
-    local host = itemFromHit(rayAt(vx, vy)) or conePick(vx, vy, 90)
-    if not host then
-        fail("Nothing pickable there.")
-        return
-    end
-
-    if marked == host and host.Parent then
-        setPick(false)
-        haulAndReport(host)
-        return
-    end
-
-    mark(host)
-    say("Marked " .. (nameOf(host) or host.Name) .. " — tap again.")
-end
-
---============================================================
--- wiring
---============================================================
-onPress(pickBtn, function() setPick(not picking) end)
-onPress(reopen, function()
-    if picking then setPick(false) else
-        panel.Visible = true
-        reopen.Visible = false
-    end
-end)
-onPress(cycleBtn, doCycle)
-onPress(nextBtn, doNext)
-onPress(takeBtn, doTake)
-onPress(centerBtn, doCenter)
-onPress(nearestBtn, doNearest)
-onPress(fetchBtn, grabSelected)
-onPress(looseBtn, grabLoose)
-
-local function stopRun()
-    State.running = false
-    buyBtn.Text = "BUY & HAUL"
-    buyBtn.BackgroundColor3 = Color3.fromRGB(45, 120, 66)
-    say("Stopped.")
-end
-
-onPress(buyBtn, function()
-    if State.running then stopRun() return end
-    if not State.item then fail("Select an item first.") return end
-
-    local count = math.clamp(tonumber(amountBox.Text) or 1, 1, 50)
-    State.running = true
-    buyBtn.Text = "STOP"
-    buyBtn.BackgroundColor3 = Color3.fromRGB(150, 55, 55)
-    say("Starting...")
-
-    task.spawn(function()
-        local ok, err = pcall(function()
-            repeat
-                for _ = 1, count do
-                    if not State.running then break end
-                    buyOne(State.item)
-                    task.wait(0.3)
-                end
-                if State.loopBuy and State.running then
-                    task.wait(0.8)
-                    local pr = priceOf(State.item)
-                    if pr and money() < pr then
-                        fail("Out of money.")
-                        State.running = false
-                    end
-                else
-                    State.running = false
-                end
-            until not State.running
-        end)
-
-        State.running = false
-        buyBtn.Text = "BUY & HAUL"
-        buyBtn.BackgroundColor3 = Color3.fromRGB(45, 120, 66)
-        if ok then say("Done.") else fail("Error: " .. tostring(err)) end
-        lastSig = nil
-        refreshList()
-    end)
-end)
-
-onPress(miniBtn, function()
-    panel.Visible = false
-    reopen.Visible = true
-end)
-
-onPress(closeBtn, function()
-    if getgenv().LT2Haul then getgenv().LT2Haul.destroy() end
-end)
-
-amountBox.FocusLost:Connect(function()
-    amountBox.Text = tostring(math.clamp(tonumber(amountBox.Text) or 1, 1, 50))
-end)
-
-search:GetPropertyChangedSignal("Text"):Connect(refreshList)
-
-local dragging, dragFrom, dragPos
-header.InputBegan:Connect(function(i)
-    local t = i.UserInputType
-    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then return end
-    dragging, dragFrom, dragPos = true, i.Position, panel.Position
-    i.Changed:Connect(function()
-        if i.UserInputState == Enum.UserInputState.End then dragging = false end
-    end)
-end)
-
-UIS.InputChanged:Connect(function(i)
-    if not dragging then return end
-    local t = i.UserInputType
-    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseMovement then return end
-    local d = i.Position - dragFrom
-    panel.Position = UDim2.new(
-        dragPos.X.Scale, dragPos.X.Offset + d.X,
-        dragPos.Y.Scale, dragPos.Y.Offset + d.Y)
-end)
-
-pcall(function()
-    UIS.TouchTapInWorld:Connect(function(pos, byUi)
-        if picking and not byUi then tapAt(pos.X, pos.Y) end
-    end)
-end)
-
-UIS.InputBegan:Connect(function(i)
-    local t = i.UserInputType
-    if t == Enum.UserInputType.MouseButton2 and picking then
-        setPick(false)
-        return
-    end
-    if picking and t == Enum.UserInputType.MouseButton1 then
-        task.delay(0.02, function() tapAt(i.Position.X, i.Position.Y) end)
-    end
-end)
-
-UIS.InputBegan:Connect(function(i)
-    if i.UserInputType ~= Enum.UserInputType.Keyboard then return end
-    if UIS:GetFocusedTextBox() then return end
-    local k = i.KeyCode
-    if k == Enum.KeyCode.C then doCycle()
-    elseif k == Enum.KeyCode.N then doNext()
-    elseif k == Enum.KeyCode.V then doTake()
-    elseif k == Enum.KeyCode.B then doCenter()
-    elseif k == Enum.KeyCode.G then doNearest()
-    elseif k == Enum.KeyCode.T then
-        local h = marked or nearestItem(CFG.scanRange)
-        if h then State.method = nil; enqueue(function() probeMethod(h) end) end
-    elseif k == Enum.KeyCode.P then setPick(not picking)
-    elseif k == Enum.KeyCode.X then
-        if State.running then stopRun() else
-            panel.Visible = false
-            reopen.Visible = true
-        end
-    elseif k == Enum.KeyCode.Minus then
-        panel.Visible = not panel.Visible
-        reopen.Visible = not panel.Visible
-    end
-end)
-
-rebuildIndex()
-refreshList()
-
-task.spawn(function()
-    local lastMoney = -1
-    while gui.Parent do
-        local m = money()
-        moneyLbl.Text = "$" .. m
-        if not picking then selLbl.Text = "Selected: " .. (State.item or "none") end
-        diag.Text = ("meth=%s grabBtn=%s tch=%s")
-            :format(tostring(State.method), tostring(grabButton() ~= nil),
-                tostring(UIS.TouchEnabled))
-        if m ~= lastMoney then
-            lastMoney = m
-            refreshList()
-        end
-        task.wait(0.5)
-    end
-end)
-
-task.spawn(function()
-    while gui.Parent do
-        task.wait(4)
-        if not State.running and not picking then refreshList() end
-    end
-end)
-
-print("[LT2Haul] ready " .. VERSION)
-
-getgenv().LT2Haul = {
-    destroy = function()
-        State.running = false
-        if picking then setPick(false) end
-        pcall(function() gui:Destroy() end)
-        getgenv().LT2Haul = nil
-    end,
-}
+getgenv().LT2_AB = { stop = function() stopFlag = true end, version = VERSION }
