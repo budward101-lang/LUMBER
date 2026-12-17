@@ -1,30 +1,22 @@
 --[[============================================================
-  LT2 · BUY & HAUL  v9.1-pc
+  LT2 · BUY & HAUL  v9.3-pc
   ------------------------------------------------------------
-  Desktop. Hover to highlight, click to haul, right-click cancels.
+  grab → carry to counter → place → buy → haul to plot → unbox
 
-  Flow: grab → walk to counter → place → confirm sale → haul to
-  base → unbox. Each stage is verified before the next starts.
-
-  v9.1 fixes
-  • carry probe now runs after the character is in range, so it
-    can actually succeed instead of defaulting to brute
-  • counter and cashier lookups fall back to a full workspace
-    scan when Stores is absent
-  • buy loop runs inside the work queue; two hauls can no longer
-    overlap
-  • placement is verified on the counter before the sale fires,
-    and retried twice before giving up
-  • probe leaves a clean state (drag released, item dropped)
-  • plot lookup cached for 2s instead of scanned twice per haul
-  • base return happens even if no plot anchor was resolved
-  • probe accepts the item and leaves it in hand when a verb wins
-
-  KEYS  P pick · G nearest · C cycle · T probe
-        X stop/close · - minimise
+  v9.3 — continuous carry writer
+  • one RenderStepped connection writes the part's CFrame on
+    every frame for the entire trip, instead of a 0.3s burst
+    followed by a gap the server fills by reverting
+  • the same connection walks the character along behind the
+    item, so it never leaves carry range mid-haul
+  • counter placement uses the same continuous writer
+  • ownership asked once at grab, never gates progress
+  • probe nudges the part to detect a working remote
+  • failed haul retries once on brute
+  • no counter → item comes home instead of aborting
 ============================================================]]
 
-local VERSION = "v9.1-pc"
+local VERSION = "v9.3-pc"
 
 if getgenv and getgenv().LT2Haul then
     pcall(function() getgenv().LT2Haul.destroy() end)
@@ -38,18 +30,15 @@ local UIS     = game:GetService("UserInputService")
 local GuiSvc  = game:GetService("GuiService")
 local player  = Players.LocalPlayer
 
---============================================================
--- config
---============================================================
 local CFG = {
-    scanRange   = 70,
-    scanCap     = 40,
-    hopDistance = 110,
-    holdFrames  = 4,
-    holdStep    = 0.07,
-    arrive      = 10,
-    standGap    = 4.5,
-    placeTries  = 3,
+    scanRange  = 70,
+    scanCap    = 40,
+    tripTime   = 1.4,
+    placeTime  = 0.8,
+    arrive     = 10,
+    standGap   = 4.5,
+    followDist = 6,
+    placeTries = 3,
 }
 
 local VERBS = { "Pick up", "Pickup", "Grab", "Carry", "Take", "Hold" }
@@ -68,27 +57,14 @@ local NAME_KEYS = {
     "BoxItemName", "ItemName", "PurchasedBoxItemName", "DisplayName", "Item",
 }
 
---============================================================
--- state
---============================================================
 local State = {
-    item = nil,
-    unbox = true,
-    affordable = true,
-    loopBuy = false,
-    autoHaul = false,
-    running = false,
-    slot = 0,
-    method = nil,
-    sig = 1,
-    verb = nil,
+    item = nil, unbox = true, affordable = true, loopBuy = false,
+    autoHaul = false, running = false, slot = 0,
+    method = nil, sig = 1, verb = nil,
 }
 
 local queue, busy = {}, false
 
---============================================================
--- remotes
---============================================================
 local function firstChild(parent, names)
     if not parent then return nil end
     for _, n in ipairs(names) do
@@ -114,9 +90,6 @@ local Interact  = firstChild(Interaction, { "ClientInteracted", "ClientInteract"
 local PlayerChatted = firstChild(RS:FindFirstChild("NPCDialog"), { "PlayerChatted" })
 local ItemInfo      = firstChild(RS, { "ClientItemInfo", "ItemInfo" })
 
---============================================================
--- roots
---============================================================
 local Stores       = workspace:FindFirstChild("Stores")
 local ShopItems    = Stores and Stores:FindFirstChild("ShopItems")
 local PlayerModels = workspace:FindFirstChild("PlayerModels")
@@ -125,9 +98,6 @@ local LogModels    = workspace:FindFirstChild("LogModels")
 local RAY_EXCLUDE = Enum.RaycastFilterType.Exclude
     or Enum.RaycastFilterType.Blacklist
 
---============================================================
--- status
---============================================================
 local status
 local function say(t)
     if status then
@@ -144,9 +114,6 @@ local function fail(t)
     warn("[LT2Haul] " .. t)
 end
 
---============================================================
--- instance helpers
---============================================================
 local partCache = setmetatable({}, { __mode = "k" })
 local nameCache = setmetatable({}, { __mode = "k" })
 
@@ -154,10 +121,8 @@ local function partOf(o)
     if not o then return nil end
     if o:IsA("BasePart") then return o end
     if not o:IsA("Model") then return nil end
-
     local hit = partCache[o]
     if hit ~= nil then return hit or nil end
-
     local found = o.PrimaryPart
         or o:FindFirstChild("WoodSection")
         or o:FindFirstChildWhichIsA("BasePart", true)
@@ -199,9 +164,7 @@ end
 
 local function readName(v)
     local val = v.Value
-    if typeof(val) == "string" then
-        return val ~= "" and val or nil
-    end
+    if typeof(val) == "string" then return val ~= "" and val or nil end
     if typeof(val) == "Instance" then
         local inner = val:FindFirstChild("ItemName")
         if inner and typeof(inner.Value) == "string" and inner.Value ~= "" then
@@ -215,7 +178,6 @@ end
 local function nameOf(o)
     local hit = nameCache[o]
     if hit ~= nil then return hit or nil end
-
     local out
     for _, k in ipairs(NAME_KEYS) do
         local v = o:FindFirstChild(k)
@@ -235,14 +197,10 @@ local function nameOf(o)
             end
         end
     end
-
     nameCache[o] = out or false
     return out
 end
 
---============================================================
--- character
---============================================================
 local function rootOf()
     local c = player.Character
     return c and c:FindFirstChild("HumanoidRootPart") or nil
@@ -261,29 +219,30 @@ local function money()
 end
 
 --============================================================
--- ownership
+-- ownership, advisory
 --============================================================
-local function requestOwn(p)
-    if not p or not p.Parent then return end
-    if Ownership then pcall(function() Ownership:FireServer(p) end) end
-    pcall(function() p:SetNetworkOwner(player) end)
-end
-
 local function owns(p)
     if not p then return false end
     local ok, o = pcall(function() return p:GetNetworkOwner() end)
     return ok and o == player
 end
 
-local function waitOwn(p, t)
+local function askOwn(p)
+    if not p or not p.Parent then return end
+    if Ownership then pcall(function() Ownership:FireServer(p) end) end
+    pcall(function() p:SetNetworkOwner(player) end)
+end
+
+local function secure(p, t)
     if not p then return false end
-    local start = os.clock()
-    while os.clock() - start < (t or 1.5) do
-        if owns(p) and not p.Anchored then return true end
-        requestOwn(p)
+    local deadline = os.clock() + (t or 1.2)
+    while os.clock() < deadline do
+        if owns(p) then return true end
+        askOwn(p)
         task.wait(0.05)
     end
-    return owns(p) and not p.Anchored
+    askOwn(p)
+    return owns(p)
 end
 
 local function release(host)
@@ -322,14 +281,12 @@ end
 local function itemFrom(inst)
     if not inst then return nil end
     if player.Character and inst:IsDescendantOf(player.Character) then return nil end
-
     local n = inst
     for _ = 1, 8 do
         if not n or n == workspace then break end
         if looksLikeItem(n) then return n end
         n = n.Parent
     end
-
     if inst:IsA("BasePart")
         and not SKIP[inst.Name:lower()]
         and inst.Size.Magnitude < 60 then
@@ -342,9 +299,6 @@ local function itemFromHit(hit)
     return hit and itemFrom(hit.Instance) or nil
 end
 
---============================================================
--- matching
---============================================================
 local function norm(s)
     return (tostring(s):lower():gsub("[%s_%-%./]", ""))
 end
@@ -352,23 +306,17 @@ end
 local function score(o, target)
     local t = norm(target)
     if t == "" then return 0 end
-
     local n = nameOf(o)
     if n then
         local b = norm(n)
         if b == t then return 4 end
         if #b >= 4 and #t >= 4
-            and (b:find(t, 1, true) or t:find(b, 1, true)) then
-            return 3
-        end
+            and (b:find(t, 1, true) or t:find(b, 1, true)) then return 3 end
     end
-
     local m = norm(o.Name)
     if m == t then return 2 end
     if #m >= 4 and #t >= 4
-        and (m:find(t, 1, true) or t:find(m, 1, true)) then
-        return 1
-    end
+        and (m:find(t, 1, true) or t:find(m, 1, true)) then return 1 end
     return 0
 end
 
@@ -459,7 +407,6 @@ local function lookup(name)
     local t = norm(name)
     if t == "" then return nil end
     if usable(index.exact[t]) then return index.exact[t] end
-
     if #t >= 4 then
         for _, e in ipairs(index.list) do
             if e.tok:find(t, 1, true) or t:find(e.tok, 1, true) then
@@ -467,7 +414,6 @@ local function lookup(name)
             end
         end
     end
-
     for w in name:lower():gmatch("[%a%d]+") do
         if #w >= 4 then
             local b = index.words[w]
@@ -484,7 +430,6 @@ end
 local function findStoreItem(name)
     local hit = lookup(name)
     if hit then return hit end
-
     local best, bestScore, seen = nil, 0, 0
     for _, o in ipairs(workspace:GetDescendants()) do
         seen = seen + 1
@@ -511,9 +456,7 @@ local function findLoose(name)
                     local own = h:FindFirstChild("Owner")
                     if own and (own.Value == nil or own.Value == player) then
                         local s = score(h, name)
-                        if s > bestScore then
-                            best, bestScore = h, s
-                        end
+                        if s > bestScore then best, bestScore = h, s end
                     end
                 end
             end
@@ -522,19 +465,14 @@ local function findLoose(name)
     return best
 end
 
---============================================================
--- scanning
---============================================================
 local function scanNearby(range)
     local root = rootOf()
     local out = {}
     if not root then return out end
-
     local seenHosts, i = {}, 0
     for _, d in ipairs(workspace:GetDescendants()) do
         i = i + 1
         if i % 400 == 0 then task.wait() end
-
         if d:IsA("BasePart") and not d:IsDescendantOf(player.Character) then
             local skip = SKIP[d.Name:lower()] or d.Size.Magnitude > 60
             if not skip then
@@ -552,9 +490,7 @@ local function scanNearby(range)
             end
         end
     end
-
     table.sort(out, function(a, b) return a.dist < b.dist end)
-
     local trimmed = {}
     for k = 1, math.min(#out, CFG.scanCap) do trimmed[k] = out[k] end
     return trimmed
@@ -567,7 +503,7 @@ local function nearestItem(range)
 end
 
 --============================================================
--- plot (cached)
+-- plot
 --============================================================
 local plotCache, plotAt = nil, 0
 
@@ -575,7 +511,6 @@ local function findPlot()
     if plotCache and plotCache.Parent and os.clock() - plotAt < 2 then
         return plotCache
     end
-
     plotCache = nil
     for _, o in ipairs(workspace:GetDescendants()) do
         if o:IsA("Model") then
@@ -589,40 +524,40 @@ local function findPlot()
             end
         end
     end
-
     plotAt = os.clock()
     return plotCache
 end
 
-local function baseCF()
-    local plot = findPlot()
-    if not plot then return nil end
-    return CFrame.new(plot.OriginSquare.Position + Vector3.new(0, 6, 0))
-end
-
 local function goBase()
-    local cf = baseCF()
-    if cf then tp(cf) end
+    local plot = findPlot()
+    if not plot then return end
+    tp(CFrame.new(plot.OriginSquare.Position + Vector3.new(0, 6, 0)))
 end
 
 local function dropPoint()
     local plot = findPlot()
     if plot then
-        local origin = plot.OriginSquare.CFrame
+        local origin = plot.OriginSquare
         local n = State.slot
         State.slot = n + 1
         local x = ((n % 6) - 3) * 7
         local z = ((math.floor(n / 6) % 6) - 3) * 7
-        return CFrame.new(origin.Position + Vector3.new(x, 7, z)), true
+        local flat = origin.Position + Vector3.new(x, 0, z)
+        local params = RaycastParams.new()
+        params.FilterType = RAY_EXCLUDE
+        params.FilterDescendantsInstances = { player.Character }
+        local hit = workspace:Raycast(
+            flat + Vector3.new(0, 20, 0), Vector3.new(0, -60, 0), params)
+        local y = hit and (hit.Position.Y + 2) or (flat.Y + 3)
+        return CFrame.new(Vector3.new(flat.X, y, flat.Z)), true
     end
-
     local root = rootOf()
     if not root then return nil, false end
     return root.CFrame * CFrame.new(0, 1, -9), false
 end
 
 --============================================================
--- carry
+-- carry primitives
 --============================================================
 local function fireVerb(host, verb)
     if not Interact or not host or not verb then return end
@@ -657,12 +592,10 @@ end
 
 local function beginCarry(p)
     if not p then return end
+    askOwn(p)
     if State.method == "interact" then
         fireVerb(p.Parent, State.verb)
         task.wait(0.12)
-    elseif State.method == "brute" then
-        requestOwn(p)
-        task.wait(0.08)
     else
         dragOn(p)
     end
@@ -678,8 +611,51 @@ local function endCarry(p)
 end
 
 --============================================================
+-- continuous writer
+-- Writes the part's CFrame on every frame and walks the
+-- character along behind it, exactly like a real drag.
+--============================================================
+local function runCarry(host, targetRef, seconds)
+    local p = partOf(host)
+    if not p then return false end
+
+    local conn
+    conn = RunSvc.RenderStepped:Connect(function()
+        if not host.Parent or not p.Parent then
+            conn:Disconnect()
+            return
+        end
+
+        local cf = targetRef.cf
+        if not cf then return end
+
+        pose(host, cf)
+        p.CFrame = cf
+
+        local root = rootOf()
+        if root then
+            local away = root.Position - p.Position
+            local flat = Vector3.new(away.X, 0, away.Z)
+            if flat.Magnitude > CFG.followDist then
+                tp(CFrame.new(p.Position + flat.Unit * (CFG.followDist - 1)
+                    + Vector3.new(0, 3, 0)))
+            end
+        end
+    end)
+
+    task.wait(seconds)
+    conn:Disconnect()
+
+    if not host.Parent then return false end
+    if targetRef.cf then
+        pose(host, targetRef.cf)
+        p.CFrame = targetRef.cf
+    end
+    return true
+end
+
+--============================================================
 -- probe
--- call only while the character is already beside the item
 --============================================================
 local function probeMethod(host)
     local p = partOf(host)
@@ -688,23 +664,21 @@ local function probeMethod(host)
         return
     end
 
-    say("Testing carry methods...")
-    if not waitOwn(p, 2) then
-        State.method = "brute"
-        return
-    end
+    say("Testing carry...")
+    secure(p, 1.5)
 
     for s = 1, 3 do
         if not p.Parent then break end
-        local before = p.Position
         State.sig = s
+        local before = p.Position
         dragOn(p)
-        task.wait(0.35)
-        local moved = (p.Position - before).Magnitude
+        task.wait(0.1)
+        local ref = { cf = p.CFrame * CFrame.new(2, 0, 0) }
+        runCarry(host, ref, 0.25)
         dragOff(p)
-        if moved > 0.5 then
+        if (p.Position - before).Magnitude > 0.4 then
             State.method = "drag"
-            say("Drag works (shape " .. s .. ").")
+            say("Carry: drag (shape " .. s .. ").")
             return
         end
     end
@@ -713,19 +687,26 @@ local function probeMethod(host)
         for _, v in ipairs(VERBS) do
             if not p.Parent then break end
             local before = p.Position
+            local anchored = p.Anchored
             fireVerb(host, v)
-            task.wait(0.35)
-            if (p.Position - before).Magnitude > 0.5 then
+            task.wait(0.15)
+            local ref = { cf = p.CFrame * CFrame.new(2, 0, 0) }
+            runCarry(host, ref, 0.25)
+            local moved = (p.Position - before).Magnitude
+            local picked = p.Anchored ~= anchored
+            if moved > 0.4 or picked then
                 State.method = "interact"
                 State.verb = v
-                say("Pickup works (\"" .. v .. "\").")
+                pcall(function() fireVerb(host, "Drop") end)
+                task.wait(0.1)
+                say("Carry: pickup (\"" .. v .. "\").")
                 return
             end
         end
     end
 
     State.method = "brute"
-    say("No carry accepted — brute force only.")
+    say("Carry: brute force.")
 end
 
 --============================================================
@@ -745,39 +726,9 @@ local function standBeside(p)
     task.wait(0.2)
 end
 
-local function writePose(host, cf, frames)
-    host = resolve(host)
-    if not host or not cf then return false end
-    local p = partOf(host)
-    if not p then return false end
-    if not waitOwn(p, 1.2) then return false end
-
-    local conn
-    conn = RunSvc.RenderStepped:Connect(function()
-        if not host.Parent or not p.Parent then
-            conn:Disconnect()
-            return
-        end
-        pose(host, cf)
-        p.CFrame = cf
-    end)
-
-    task.wait((frames or CFG.holdFrames) * CFG.holdStep)
-    conn:Disconnect()
-
-    if not host.Parent then return false end
-    pose(host, cf)
-    p.CFrame = cf
-    return true
-end
-
---============================================================
--- haul to base
---============================================================
-local function haul(host)
+local function haulOnce(host)
     host = resolve(host)
     if not host then return false end
-
     local p = partOf(host)
     if not p then return false end
     if not rootOf() then
@@ -785,13 +736,8 @@ local function haul(host)
         return false
     end
 
-    -- in range first, so the probe can succeed and the server
-    -- will accept the drag start
     standBeside(p)
-    if not waitOwn(p, 2) then
-        fail("Ownership refused.")
-        return false
-    end
+    secure(p, 1.5)
 
     if not State.method then probeMethod(host) end
     if not host.Parent then return false end
@@ -803,59 +749,85 @@ local function haul(host)
     end
 
     beginCarry(p)
-    task.wait(0.08)
+    task.wait(0.1)
 
-    local from = p.Position
-    local to = dest.Position
+    local from = p.CFrame
     local rot = dest - dest.Position
-    local dist = (to - from).Magnitude
-    local steps = math.clamp(math.ceil(dist / CFG.hopDistance), 1, 10)
+    local ref = { cf = from }
 
+    -- one continuous writer for the whole trip
+    local conn
+    conn = RunSvc.RenderStepped:Connect(function()
+        if not host.Parent or not p.Parent then
+            conn:Disconnect()
+            return
+        end
+        local cf = ref.cf
+        pose(host, cf)
+        p.CFrame = cf
+        local root = rootOf()
+        if root then
+            local away = root.Position - p.Position
+            local flat = Vector3.new(away.X, 0, away.Z)
+            if flat.Magnitude > CFG.followDist then
+                tp(CFrame.new(p.Position + flat.Unit * (CFG.followDist - 1)
+                    + Vector3.new(0, 3, 0)))
+            end
+        end
+    end)
+
+    local steps = 8
+    local startPos = from.Position
     for i = 1, steps do
         if not host.Parent or not p.Parent then break end
-        local mid = from:Lerp(to, i / steps)
-        tp(CFrame.new(mid + Vector3.new(0, 4, 0)))
-        task.wait(0.08)
-        waitOwn(p, 1)
-        writePose(host, CFrame.new(mid) * rot, 3)
-        task.wait(0.08)
+        local mid = startPos:Lerp(dest.Position, i / steps)
+        ref.cf = CFrame.new(mid) * rot
+        task.wait(CFG.tripTime / steps)
     end
+
+    ref.cf = dest
+    task.wait(0.35)
+    conn:Disconnect()
 
     if not host.Parent or not p.Parent then
         goBase()
         return false
     end
 
-    writePose(host, dest, CFG.holdFrames)
+    pose(host, dest)
+    p.CFrame = dest
     task.wait(0.1)
 
-    if (p.Position - to).Magnitude > CFG.arrive then
+    if (p.Position - dest.Position).Magnitude > CFG.arrive then
         standBeside(p)
-        waitOwn(p, 1.5)
-        writePose(host, dest, 5)
-        task.wait(0.15)
+        secure(p, 1)
+        local ref2 = { cf = dest }
+        runCarry(host, ref2, 0.4)
+        task.wait(0.1)
     end
 
-    local moved = (p.Position - from).Magnitude
-    local landed = (p.Position - to).Magnitude <= CFG.arrive
+    local landed = (p.Position - dest.Position).Magnitude <= CFG.arrive
 
     endCarry(p)
     task.wait(0.05)
     release(host)
-
     goBase()
 
-    if not landed then
-        fail(("Moved %.1f studs, not to target."):format(moved))
-        return false
-    end
     if onPlot then State.slot = State.slot end
-    return true
+    return landed
 end
 
---============================================================
--- queue
---============================================================
+local function haul(host)
+    if haulOnce(host) then return true end
+    if not host or not host.Parent then return false end
+    if State.method ~= "brute" then
+        say("Retrying on brute...")
+        State.method = "brute"
+        if haulOnce(host) then return true end
+    end
+    return false
+end
+
 function enqueue(fn)
     queue[#queue + 1] = fn
     if busy then return end
@@ -870,7 +842,6 @@ function enqueue(fn)
     end)
 end
 
--- synchronous deliver, used inside queued work
 local function deliver(host, label)
     if not host or not host.Parent then
         fail("Target vanished.")
@@ -926,7 +897,6 @@ local function nearestCounter(pos)
     if #counters == 0 or os.clock() - countersAt > 10 then
         refreshCounters()
     end
-
     local best, bd
     for _, c in ipairs(counters) do
         local d = (c.Position - pos).Magnitude
@@ -940,7 +910,6 @@ local function cashierAt(counter)
     if parent and parent:IsA("Model") and parent:FindFirstChild("Head") then
         return parent
     end
-
     local best, bd
     if Stores then
         for _, s in ipairs(Stores:GetChildren()) do
@@ -953,7 +922,6 @@ local function cashierAt(counter)
         end
     end
     if best then return best end
-
     local i = 0
     for _, d in ipairs(workspace:GetDescendants()) do
         i = i + 1
@@ -1019,13 +987,39 @@ local function placeOnCounter(item, counter)
 
     for try = 1, CFG.placeTries do
         if not item.Parent then return false end
-        writePose(item, dest, 6)
-        task.wait(0.2)
+
+        -- walk the item in with the continuous writer
+        local ref = { cf = p.CFrame }
+        local from = p.CFrame.Position
+        local conn
+        conn = RunSvc.RenderStepped:Connect(function()
+            if not item.Parent or not p.Parent then
+                conn:Disconnect()
+                return
+            end
+            pose(item, ref.cf)
+            p.CFrame = ref.cf
+        end)
+
+        for i = 1, 6 do
+            ref.cf = CFrame.new(from:Lerp(dest.Position, i / 6)) * keep
+            task.wait(CFG.placeTime / 6)
+        end
+        ref.cf = dest
+        task.wait(0.25)
+        conn:Disconnect()
+
+        if item.Parent then
+            pose(item, dest)
+            p.CFrame = dest
+        end
+        task.wait(0.15)
+
         if itemOn(item, counter) then return true end
         if try < CFG.placeTries then
             say(("Placement retry %d..."):format(try))
             standBeside(p)
-            waitOwn(p, 1.5)
+            secure(p, 1)
         end
     end
     return itemOn(item, counter)
@@ -1079,9 +1073,6 @@ local function sellTo(cashier, counter)
     return got
 end
 
---============================================================
--- buy, end to end
---============================================================
 local function buyOne(name)
     if not rootOf() then
         fail("No character.")
@@ -1103,7 +1094,6 @@ local function buyOne(name)
             deliver(loose, name)
             return true
         end
-
         say(name .. " out of stock — waiting...")
         for _ = 1, 240 do
             if not State.running then break end
@@ -1124,37 +1114,24 @@ local function buyOne(name)
         return false
     end
 
-    local counter, cdist = nearestCounter(p.Position)
-    if not counter then
-        fail("No counter found.")
-        return false
-    end
-    if cdist and cdist > 400 then
-        fail(("Nearest counter is %.0f studs away."):format(cdist))
-        return false
+    local counter = nearestCounter(p.Position)
+    local cashier = counter and cashierAt(counter)
+
+    if not counter or not cashier then
+        say("No counter/cashier — taking " .. name .. " home.")
+        deliver(item, name)
+        return true
     end
 
-    local cashier = cashierAt(counter)
-    if not cashier then
-        fail("No cashier at that counter.")
-        return false
-    end
-
-    -- 1. reach the item
     standBeside(p)
-    if not waitOwn(p, 2) then
-        fail("Ownership refused on " .. name .. ".")
-        return false
-    end
+    secure(p, 1.5)
 
-    -- 2. learn how this server carries, now that we're in range
     if not State.method then probeMethod(item) end
     if not item.Parent then
-        fail("Item vanished during probe.")
+        fail("Item vanished.")
         return false
     end
 
-    -- 3. carry it to the counter
     say("Moving " .. name .. " to the counter...")
     beginCarry(p)
     task.wait(0.1)
@@ -1169,21 +1146,17 @@ local function buyOne(name)
     standAtCounter(counter, cashier)
     task.wait(0.3)
 
-    -- 4. sell
     local bought = sellTo(cashier, counter)
 
     if not bought then
-        say("Sale unconfirmed — hauling the box home anyway.")
-        local fallback = item.Parent and item or nil
-        if fallback then deliver(fallback, name) end
-        return fallback ~= nil
+        say("Sale unconfirmed — taking the box home anyway.")
+        if item.Parent then deliver(item, name) end
+        return item.Parent ~= nil
     end
 
-    -- 5. haul the purchased box home
     task.wait(0.2)
     deliver(bought, name)
 
-    -- 6. unbox at base
     if State.unbox and bought.Parent then
         for _ = 1, 4 do
             if not bought.Parent then break end
@@ -1196,9 +1169,6 @@ local function buyOne(name)
     return true
 end
 
---============================================================
--- grab actions
---============================================================
 local function grabSelected()
     if not State.item then
         fail("Select an item first.")
@@ -1229,21 +1199,14 @@ local function grabLoose()
             end
         end
     end
-
     if #targets == 0 then
         fail("Nothing loose.")
         return
     end
-
     say(("Hauling %d loose item(s)..."):format(#targets))
-    for _, m in ipairs(targets) do
-        deliverQueued(m)
-    end
+    for _, m in ipairs(targets) do deliverQueued(m) end
 end
 
---============================================================
--- auto haul
---============================================================
 local function watch(c)
     if not c then return end
     c.ChildAdded:Connect(function(o)
@@ -1798,7 +1761,6 @@ search:GetPropertyChangedSignal("Text"):Connect(refreshList)
 UIS.InputBegan:Connect(function(i, processed)
     if not picking then return end
     local t = i.UserInputType
-
     if t == Enum.UserInputType.MouseButton2 then
         setPick(false)
         return
@@ -1813,7 +1775,6 @@ UIS.InputBegan:Connect(function(i, processed)
         fail("Not a movable item.")
         return
     end
-
     setPick(false)
     deliverQueued(host)
 end)
@@ -1858,7 +1819,7 @@ UIS.InputBegan:Connect(function(i)
                 local p = partOf(h)
                 if not p then return end
                 standBeside(p)
-                waitOwn(p, 2)
+                secure(p, 1.5)
                 probeMethod(h)
             end)
         end
@@ -1869,7 +1830,7 @@ UIS.InputBegan:Connect(function(i)
         end
     elseif k == Enum.KeyCode.Minus then
         panel.Visible = not panel.Visible
-        reopen.Visible = not panel.Visible
+        reopen.Visible = not reopen.Visible
     end
 end)
 
